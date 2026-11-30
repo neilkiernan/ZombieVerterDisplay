@@ -92,12 +92,7 @@ void DisplayManager::ProcessClockwiseInput() {
     } else if (screenIndex == PARAMETERSCREEN && !isEditingParam) {
       NextParameter();
     } else if (screenIndex == PARAMETERSCREEN && isEditingParam && parameterCount > 0) {
-      // Increment parameter value while editing
-      Parameter &param = parameters[currentParameterIndex];
-      float newValue = tempParamValue + 1.0f;
-      if (newValue <= param.maximum) {
-        tempParamValue = newValue;
-      }
+      stepParameter(+1);
     } else if (screenIndex == SPOTPARAMSCREEN) {
       NextSpotParameter();
     } else if (!isEditing && screenIndex < LASTSCREEN) {
@@ -106,8 +101,10 @@ void DisplayManager::ProcessClockwiseInput() {
       gearSetting++;
     }else if (isEditing && screenIndex == MOTORSETTINGSCREEN && motorSetting < 3) {
       motorSetting++;
-    } else if (isEditing && screenIndex == REGENSETTINGSCREEN && regenSetting < 0) {
-      regenSetting = regenSetting + 5;
+    } else if (isEditing && screenIndex == REGENSETTINGSCREEN) {
+      float rmin = -35, rmax = 0;
+      getParamLimits(REGEN_MAX_PARAM_ID, rmin, rmax);
+      regenSetting = (int16_t)min((int)rmax, regenSetting + 5);
     }
 }
 
@@ -117,12 +114,7 @@ void DisplayManager::ProcessAnticlockwiseInput() {
       } else if (screenIndex == PARAMETERSCREEN && !isEditingParam) {
         PreviousParameter();
       } else if (screenIndex == PARAMETERSCREEN && isEditingParam && parameterCount > 0) {
-        // Decrement parameter value while editing
-        Parameter &param = parameters[currentParameterIndex];
-        float newValue = tempParamValue - 1.0f;
-        if (newValue >= param.minimum) {
-          tempParamValue = newValue;
-        }
+        stepParameter(-1);
       } else if (screenIndex == SPOTPARAMSCREEN) {
         PreviousSpotParameter();  
       } else if (!isEditing && screenIndex > 0) {
@@ -131,8 +123,10 @@ void DisplayManager::ProcessAnticlockwiseInput() {
         gearSetting--;
       } else if (isEditing && screenIndex == MOTORSETTINGSCREEN && motorSetting > 0) {
         motorSetting--;
-      }else if (isEditing && screenIndex == REGENSETTINGSCREEN && regenSetting > -50) {
-        regenSetting = regenSetting - 5;
+      } else if (isEditing && screenIndex == REGENSETTINGSCREEN) {
+        float rmin = -35, rmax = 0;
+        getParamLimits(REGEN_MAX_PARAM_ID, rmin, rmax);
+        regenSetting = (int16_t)max((int)rmin, regenSetting - 5);
       }
 
 }
@@ -175,7 +169,11 @@ void DisplayManager::ProcessClickInput() {
     } else if (screenIndex == PARAMETERSCREEN && parameterCount > 0 && !isEditingParam) {
       // Start editing current parameter
       isEditingParam = true;
+      editStepIndex = 1;  // 1.0
       tempParamValue = parameters[currentParameterIndex].value;
+    } else if (screenIndex == PARAMETERSCREEN && parameterCount > 0 && isEditingParam) {
+      // Click while editing: cycle the step size (numeric parameters)
+      editStepIndex = (editStepIndex + 1) % EDIT_STEP_COUNT;
     } else if (screenIndex == GEARSETTINGSCREEN) {
       lv_label_set_text(ui_gearEdittingLabel, LV_SYMBOL_EDIT);
       isEditing = true;
@@ -497,7 +495,16 @@ void DisplayManager::Loop() {
   }
 }
 
+void DisplayManager::freeUnits(Parameter* list, int count) {
+  for (int i = 0; i < count; i++) {
+    free(list[i].unit);
+    list[i].unit = nullptr;
+  }
+}
+
 void DisplayManager::LoadParameters() {
+  freeUnits(parameters, parameterCount);
+  freeUnits(spotParameters, spotParameterCount);
   parameterCount = 0;
   spotParameterCount = 0;
   
@@ -517,11 +524,9 @@ void DisplayManager::LoadParameters() {
       parameters[parameterCount].name[sizeof(parameters[parameterCount].name) - 1] = '\0';
 
 
-      if (paramObj.containsKey("unit")) {
-        strncpy(parameters[parameterCount].unit, paramObj["unit"].as<String>().c_str(), sizeof(parameters[parameterCount].unit) - 1);
-        parameters[parameterCount].unit[sizeof(parameters[parameterCount].unit) - 1] = '\0';
-      } else {
-        strcpy(parameters[parameterCount].unit, "");
+      parameters[parameterCount].unit = strdup(paramObj.containsKey("unit") ? paramObj["unit"].as<String>().c_str() : "");
+      if (parameters[parameterCount].unit == nullptr) {
+        break;  // out of memory: keep what we have
       }
 
       parameters[parameterCount].value = paramObj.containsKey("value") ? paramObj["value"].as<float>() : 0.0f;
@@ -546,11 +551,9 @@ void DisplayManager::LoadParameters() {
       spotParameters[spotParameterCount].name[sizeof(spotParameters[spotParameterCount].name) - 1] = '\0';
 
 
-      if (paramObj.containsKey("unit")) {
-        strncpy(spotParameters[spotParameterCount].unit, paramObj["unit"].as<String>().c_str(), sizeof(spotParameters[spotParameterCount].unit) - 1);
-        spotParameters[spotParameterCount].unit[sizeof(spotParameters[spotParameterCount].unit) - 1] = '\0';
-      } else {
-        strcpy(spotParameters[spotParameterCount].unit, "");
+      spotParameters[spotParameterCount].unit = strdup(paramObj.containsKey("unit") ? paramObj["unit"].as<String>().c_str() : "");
+      if (spotParameters[spotParameterCount].unit == nullptr) {
+        break;  // out of memory: keep what we have
       }
 
       spotParameters[spotParameterCount].value = paramObj.containsKey("value") ? paramObj["value"].as<float>() : 0.0f;
@@ -565,6 +568,9 @@ void DisplayManager::LoadParameters() {
     }
   }
   
+  if (currentParameterIndex >= parameterCount) currentParameterIndex = 0;
+  if (currentSpotParameterIndex >= spotParameterCount) currentSpotParameterIndex = 0;
+
   Serial.print("Loaded ");
   Serial.print(parameterCount);
   Serial.println(" parameters for settings screen");
@@ -798,6 +804,10 @@ void DisplayManager::ParameterScreenRefresh() {
     setText(valueLabel, "0.00");
     lv_obj_set_style_text_font(valueLabel, &lv_font_montserrat_48, 0);
     lv_obj_set_style_text_color(valueLabel, lv_color_make(0, 255, 0), 0);
+    // Long option names scroll instead of running off the screen
+    lv_obj_set_width(valueLabel, 310);
+    lv_label_set_long_mode(valueLabel, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_set_style_text_align(valueLabel, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(valueLabel, LV_ALIGN_CENTER, 0, 0);
     
     // Info (range, default, etc.)
@@ -828,8 +838,8 @@ void DisplayManager::ParameterScreenRefresh() {
     char valueStr[64];
     
     // Handle comma-separated unit values (like "0=None, 1=BMW")
-    if (strchr(param.unit, '=') != NULL) {
-      String parsedText = parseUnitValue(param.unit, (int)displayValue);
+    if (isEnumUnit(param.unit)) {
+      String parsedText = parseUnitValue(param.unit, (int)lroundf(displayValue));
       strncpy(valueStr, parsedText.c_str(), sizeof(valueStr) - 1);
       valueStr[sizeof(valueStr) - 1] = '\0';
     } else {
@@ -858,8 +868,10 @@ void DisplayManager::ParameterScreenRefresh() {
     
     // Show current position and editing instructions
     char navStr[128];
-    if (isEditingParam) {
-      snprintf(navStr, sizeof(navStr), "EDITING | Rotate: ±1 | Double-Click: Save");
+    if (isEditingParam && isEnumUnit(param.unit)) {
+      snprintf(navStr, sizeof(navStr), "EDITING | Rotate: option | Double-Click: Save");
+    } else if (isEditingParam) {
+      snprintf(navStr, sizeof(navStr), "EDITING | Rotate: %g | Click: step | Double-Click: Save", EDIT_STEPS[editStepIndex]);
     } else {
       snprintf(navStr, sizeof(navStr), "Parameter %d/%d | Click: Edit | Double-Click: Exit", 
                currentParameterIndex + 1, parameterCount);
@@ -914,6 +926,8 @@ void DisplayManager::SpotParameterScreenRefresh() {
     setText(valueLabel, "0.00");
     lv_obj_set_style_text_font(valueLabel, &lv_font_montserrat_46, 0);
     lv_obj_set_style_text_color(valueLabel, lv_color_make(0, 255, 0), 0);
+    lv_obj_set_width(valueLabel, 310);
+    lv_label_set_long_mode(valueLabel, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_obj_set_style_text_align(valueLabel, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(valueLabel, LV_ALIGN_CENTER, 0, -5);
     
@@ -921,6 +935,8 @@ void DisplayManager::SpotParameterScreenRefresh() {
     unitLabel = lv_label_create(spotParamScreen);
     setText(unitLabel, "");
     lv_obj_set_style_text_font(unitLabel, &lv_font_montserrat_22, 0);
+    lv_obj_set_width(unitLabel, 310);
+    lv_label_set_long_mode(unitLabel, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_color(unitLabel, lv_color_make(150, 150, 150), 0);
     lv_obj_set_style_text_align(unitLabel, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(unitLabel, LV_ALIGN_CENTER, 0, 25);
@@ -940,53 +956,18 @@ void DisplayManager::SpotParameterScreenRefresh() {
     
     float displayValue = param.value;
     
-    if (strchr(param.unit, '=') != NULL) {
-      // Parse the unit field to find the matching value
-      char unitCopy[64];
-      strncpy(unitCopy, param.unit, sizeof(unitCopy) - 1);
-      unitCopy[sizeof(unitCopy) - 1] = '\0';
-      
-      // Look for the integer value in the unit string
-      int intValue = (int)displayValue;
-      char searchValue[16];
-      snprintf(searchValue, sizeof(searchValue), "%d=", intValue);
-      
-      char* found = strstr(unitCopy, searchValue);
-      if (found != NULL) {
-        // Move past the "X=" part
-        found += strlen(searchValue);
-        
-        // Find the end of this option (next comma or end of string)
-        char* end = strchr(found, ',');
-        if (end != NULL) {
-          *end = '\0';  // Null terminate at comma
-        }
-        
-        // Remove leading/trailing spaces
-        while (*found == ' ') found++;
-        char* tail = found + strlen(found) - 1;
-        while (tail > found && *tail == ' ') {
-          *tail = '\0';
-          tail--;
-        }
-        
-        // Display the text instead of the numeric value
-        strncpy(valueStr, found, sizeof(valueStr) - 1);
-        valueStr[sizeof(valueStr) - 1] = '\0';
-        strcpy(displayUnit, "");  // Clear unit since text is now in value
-      } else {
-        // Value not found in unit string, show numeric value and raw unit
-        snprintf(valueStr, sizeof(valueStr), "%.2f", displayValue);
-        strncpy(displayUnit, param.unit, sizeof(displayUnit) - 1);
-        displayUnit[sizeof(displayUnit) - 1] = '\0';
-      }
+    if (isEnumUnit(param.unit)) {
+      // Show the option text for enum values (exact match, so 1 never matches "11=")
+      String text = parseUnitValue(param.unit, (int)lroundf(displayValue));
+      strncpy(valueStr, text.c_str(), sizeof(valueStr) - 1);
+      valueStr[sizeof(valueStr) - 1] = '\0';
+      displayUnit[0] = '\0';
     } else {
-      // No = sign, show numeric value and unit as is
       snprintf(valueStr, sizeof(valueStr), "%.2f", displayValue);
       strncpy(displayUnit, param.unit, sizeof(displayUnit) - 1);
       displayUnit[sizeof(displayUnit) - 1] = '\0';
     }
-    
+
     setText(valueLabel, valueStr);
     setText(unitLabel, displayUnit);
     
@@ -1041,6 +1022,62 @@ String DisplayManager::parseUnitValue(const char* unit, int value) {
   }
   
   return String(value);  // Return numeric value if no match found
+}
+
+bool DisplayManager::isEnumUnit(const char* unit) {
+  return unit != nullptr && strchr(unit, '=') != nullptr;
+}
+
+// Find the next listed option value above (direction > 0) or below the current one.
+bool DisplayManager::nextEnumValue(const char* unit, int current, int direction, int &result) {
+  bool found = false;
+  const char* p = unit;
+  while (p && *p) {
+    while (*p == ' ' || *p == ',') p++;
+    char* end;
+    long v = strtol(p, &end, 10);
+    if (end != p && *end == '=') {
+      bool better = direction > 0 ? (v > current && (!found || v < result))
+                                  : (v < current && (!found || v > result));
+      if (better) {
+        result = (int)v;
+        found = true;
+      }
+    }
+    p = strchr(p, ',');
+  }
+  return found;
+}
+
+void DisplayManager::stepParameter(int direction) {
+  Parameter &param = parameters[currentParameterIndex];
+  float newValue;
+
+  if (isEnumUnit(param.unit)) {
+    int next;
+    if (!nextEnumValue(param.unit, (int)lroundf(tempParamValue), direction, next)) return;
+    newValue = (float)next;
+  } else {
+    newValue = tempParamValue + direction * EDIT_STEPS[editStepIndex];
+    // Snap to the step so 0.1 steps don't drift (0.30000001)
+    newValue = roundf(newValue / EDIT_STEPS[editStepIndex]) * EDIT_STEPS[editStepIndex];
+  }
+
+  if (newValue > param.maximum) newValue = param.maximum;
+  if (newValue < param.minimum) newValue = param.minimum;
+  tempParamValue = newValue;
+}
+
+// Min/max for a parameter id from the VCU's params.json, if loaded.
+bool DisplayManager::getParamLimits(int id, float &minimum, float &maximum) {
+  for (int i = 0; i < parameterCount; i++) {
+    if (parameters[i].id == id) {
+      minimum = parameters[i].minimum;
+      maximum = parameters[i].maximum;
+      return true;
+    }
+  }
+  return false;
 }
 
 // Utility function to validate parameter values against min/max bounds

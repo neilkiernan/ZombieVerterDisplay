@@ -11,7 +11,7 @@
 
 struct Parameter {
     char name[32];
-    char unit[96];  // Increased to handle longer unit strings
+    char* unit;     // heap copy, full length (enum lists like "Inverter" run to ~280 chars)
     float value;
     float minimum;
     float maximum;
@@ -34,6 +34,9 @@ struct Parameter {
 #define SPOTPARAMSCREEN          9
 
 #define LASTSCREEN               7
+
+static const float EDIT_STEPS[] = { 0.1f, 1.0f, 10.0f, 100.0f };
+#define EDIT_STEP_COUNT          4
 
 #define SETTINGS_OPTION_COUNT    4   // Rotate, Fetch, Serial Relay, WiFi
 
@@ -98,6 +101,7 @@ class DisplayManager
       bool inSettingsMenu = false;
       bool isEditingParam = false;
       float tempParamValue = 0.0f;
+      int editStepIndex = 1;       // index into EDIT_STEPS while editing a numeric parameter
       int settingsMenuOption = 0;  // 0 = Rotate, 1 = Fetch, 2 = Serial relay, 3 = WiFi
       int currentRotation = 0;  // 0-3 for 0°, 90°, 180°, 270°
       
@@ -148,6 +152,11 @@ class DisplayManager
       void SpotParameterScreenRefresh();
       
       // Utility functions for parameter editing
+      void stepParameter(int direction);
+      static bool isEnumUnit(const char* unit);
+      static bool nextEnumValue(const char* unit, int current, int direction, int &result);
+      bool getParamLimits(int id, float &minimum, float &maximum);
+      static void freeUnits(Parameter* list, int count);
       String parseUnitValue(const char* unit, int value);
       bool isValidParameterValue(float value, float min, float max);
 
