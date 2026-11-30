@@ -30,7 +30,7 @@ SerialCommandHandler serialCommandHandler(canSdo);
 AsyncWebServer server(80);
 
 // Global variable to store parsed parameters
-DynamicJsonDocument paramsDoc(40960);  // 40KB to handle large params.json file
+DynamicJsonDocument paramsDoc(65536);  // 64KB: stock 2.41A params.json needs ~37KB parsed (incl. isFavorite/isHidden), headroom for custom vehicle classes
 
 volatile bool reloadParamsRequested = false;  // set by web task, handled in loop()
 bool gvretRunning = false;
@@ -145,6 +145,10 @@ bool parseParamsFile() {
 
   Serial.print("JSON parsed successfully. Parameter count: ");
   Serial.println(paramsDoc.size());
+  Serial.print("params.json memory used: ");
+  Serial.print(paramsDoc.memoryUsage());
+  Serial.print(" of ");
+  Serial.println(paramsDoc.capacity());
 
   // Add isFavorite and isHidden fields to all parameters if they don't exist
   for (JsonPair param : paramsDoc.as<JsonObject>()) {
@@ -157,6 +161,10 @@ bool parseParamsFile() {
         paramObj["isHidden"] = false;
       }
     }
+  }
+
+  if (paramsDoc.overflowed()) {
+    Serial.println("WARNING: paramsDoc full - some favourite/hidden flags not added. Increase paramsDoc size.");
   }
 
   return true;
@@ -424,7 +432,7 @@ void setup() {
       Serial.println(jsonBuffer.length());
 
       // Parse the complete JSON data
-      DynamicJsonDocument tempDoc(40960);
+      DynamicJsonDocument tempDoc(65536);  // must match paramsDoc
       DeserializationError error = deserializeJson(tempDoc, jsonBuffer);
 
       if (error) {
