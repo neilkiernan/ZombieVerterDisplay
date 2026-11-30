@@ -28,20 +28,15 @@ DisplayManager displayManager(canSdo);
 DataRetriever dataRetriever(canSdo, displayManager);
 InputManager inputManager(displayManager);
 SerialCommandHandler serialCommandHandler(canSdo);
-hw_timer_t * timer = NULL;
 AsyncWebServer server(80);
 
 // Global variable to store parsed parameters
 DynamicJsonDocument paramsDoc(40960);  // 40KB to handle large params.json file
 
-volatile bool requestNextData = false;
+volatile bool reloadParamsRequested = false;  // set by web task, handled in loop()
 bool gvretRunning = false;
 CanSDO::FetchResult lastFetchResult = CanSDO::Failed;
 CanSDO::UpdateState lastVcuUpdateState = CanSDO::UPD_IDLE;
-
-void IRAM_ATTR timerInterrupt() {
-  requestNextData = true;
-}
 
 void flushThunk( lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color_p ) {
   displayManager.Flusher(disp, area, color_p);
@@ -229,11 +224,6 @@ void setup() {
     }
   }
 
-  timer = timerBegin(0, 240, true); // Timer 0, clock divisor 80
-  timerAttachInterrupt(timer, &timerInterrupt, true); // Attach the interrupt handling function
-  timerAlarmWrite(timer, 50000, true); // Interrupt every 50ms
-  timerAlarmEnable(timer); // Enable the alarm
-
   //wifi
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID, AP_PWD);
@@ -291,8 +281,13 @@ void setup() {
       if (paramObj.containsKey("id") && paramObj.containsKey("isparam")) {
         int id = paramObj["id"].as<int>();
 
-        // Get current value from VCU
-        double currentValue = canSdo.GetValue(id);
+        // Get current value from VCU. Stop at the first failure: with the VCU absent,
+        // ~200 reads x 0.6 s each would stall the web server task long enough to trip its watchdog.
+        double currentValue = 0;
+        if (!canSdo.TryGetValue(id, currentValue)) {
+          request->send(504, "application/json", "{\"error\":\"No response from VCU\"}");
+          return;
+        }
 
         // Add to response
         valuesDoc[param.key().c_str()] = currentValue;
@@ -426,11 +421,17 @@ void setup() {
         return;
       }
 
-      // Copy the data to our global document
-      paramsDoc = tempDoc;
+      // Write to SPIFFS here; the main loop reloads it into paramsDoc and the screens,
+      // so the global document is never swapped out from under the display code.
+      bool saved = false;
+      File file = SPIFFS.open("/params.json", "w");
+      if (file) {
+        saved = serializeJson(tempDoc, file) > 0;
+        file.close();
+      }
+      if (saved) reloadParamsRequested = true;
 
-      // Save to SPIFFS
-      if (saveParamsFile()) {
+      if (saved) {
         request->send(200, "application/json", "{\"success\":true,\"message\":\"Favorites saved successfully\"}");
         Serial.println("Favorites saved successfully");
       } else {
@@ -582,8 +583,8 @@ void setup() {
       return;
     }
 
-    // Start the fetch
-    canSdo.StartJsonFetch();
+    // Start the fetch (runs on the main loop)
+    canSdo.RequestJsonFetch();
     request->send(200, "application/json", "{\"success\":true,\"message\":\"Parameter fetch started\"}");
   });
 
@@ -635,23 +636,9 @@ void setup() {
       return;
     }
 
-    // Start the update
-    Serial.println("Calling canSdo.StartVcuUpdate()...");
-    int totalPages = canSdo.StartVcuUpdate("/vcu_firmware.bin");
-    Serial.print("StartVcuUpdate returned: ");
-    Serial.println(totalPages);
-
-    if (totalPages < 0) {
-      Serial.println("ERROR: Failed to start VCU update");
-      request->send(200, "application/json", "{\"success\":false,\"error\":\"Failed to start update - check serial console\"}");
-    } else {
-      Serial.print("VCU update started successfully, total pages: ");
-      Serial.println(totalPages);
-      String response = "{\"success\":true,\"message\":\"VCU firmware update started\",\"totalPages\":";
-      response += totalPages;
-      response += "}";
-      request->send(200, "application/json", response);
-    }
+    // Start the update on the main loop; progress/errors are reported via /api/vcu-firmware/status
+    canSdo.RequestVcuUpdate("/vcu_firmware.bin");
+    request->send(200, "application/json", "{\"success\":true,\"message\":\"VCU firmware update requested\"}");
   });
 
   // VCU firmware update status API
@@ -726,6 +713,8 @@ void loop() {
     } else if (currentFetchResult == CanSDO::Failed) {
       Serial.println("JSON fetch failed!");
       displayManager.ShowErrorMessage("Fetch Failed", "Could not download\nparameters from VCU", 3000);
+      // Clear the error so normal value polling resumes (reads are refused while in ERROR)
+      canSdo.ResetError();
     }
   }
 
@@ -787,22 +776,19 @@ void loop() {
     }
   }
 
-  // Pause data retrieval when fetching params.json or updating VCU firmware to avoid CAN message conflicts
-  if (requestNextData) {
-    requestNextData = false;
-
-    CanSDO::FetchResult fetchStatus = canSdo.GetJsonFetchStatus();
-    CanSDO::UpdateState vcuUpdateStatus = canSdo.GetVcuUpdateStatus();
-    if (fetchStatus != CanSDO::InProgress && vcuUpdateStatus == CanSDO::UPD_IDLE) {
-      if (displayManager.GetScreenIndex() == SPOTPARAMSCREEN) {
-        dataRetriever.GetSpotParameterValue();
-      } else if (displayManager.GetScreenIndex() == PARAMETERSCREEN) {
-        dataRetriever.GetParameterValue();
-      }
-      else {
-        dataRetriever.GetNextValue();
-      }
+  // Params saved from the web page: reload them here, on the main loop
+  if (reloadParamsRequested) {
+    reloadParamsRequested = false;
+    if (parseParamsFile()) {
+      displayManager.LoadParameters();
     }
+  }
+
+  // Pause data retrieval when fetching params.json or updating VCU firmware to avoid CAN message conflicts
+  CanSDO::UpdateState vcuUpdateStatus = canSdo.GetVcuUpdateStatus();
+  if (currentFetchResult != CanSDO::InProgress &&
+      (vcuUpdateStatus == CanSDO::UPD_IDLE || vcuUpdateStatus == CanSDO::UPDATE_COMPLETE || vcuUpdateStatus == CanSDO::UPDATE_ERROR)) {
+    dataRetriever.Loop();
   }
 
 }

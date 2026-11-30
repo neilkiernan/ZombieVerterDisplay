@@ -49,8 +49,11 @@ class CanSDO
       void Setup();
       void Loop();
       SetResult SetValue(int id, double value);
-      double GetValue(int id);
-      void StartJsonFetch();
+      double GetValue(int id);                   // returns 0 on failure (legacy)
+      bool TryGetValue(int id, double &value);   // false on abort/timeout
+      void StartJsonFetch();                     // main loop only
+      void RequestJsonFetch();                   // safe from any task, started by Loop()
+      void RequestVcuUpdate(const char* fileName); // safe from any task, started by Loop()
       FetchResult GetJsonFetchStatus();
       void ResetError();
       const char* GetFetchProgressMessage();
@@ -68,6 +71,9 @@ class CanSDO
 
    private:
       CanSDOQueue sdoQueue;  // Centralized request queue
+      volatile bool jsonFetchRequested = false;
+      volatile bool vcuUpdateRequested = false;
+      char vcuUpdateFileName[32];
       twai_message_t outMessage;
       twai_message_t inMessage;
       State state;

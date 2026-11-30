@@ -1,5 +1,6 @@
 #include "CanSDOQueue.h"
 #include "CanSDO.h"
+#include <math.h>
 
 // SDO Command codes
 #define SDO_READ           0x40
@@ -15,6 +16,7 @@ CanSDOQueue::CanSDOQueue()
     , stateStartTime(0)
     , nextRequestId(1)
     , currentRequest(nullptr)
+    , mutex(nullptr)
     , completedRequests(0)
     , failedRequests(0)
     , timeoutRequests(0)
@@ -22,117 +24,159 @@ CanSDOQueue::CanSDOQueue()
 }
 
 void CanSDOQueue::Setup() {
+    if (mutex == nullptr) {
+        mutex = xSemaphoreCreateRecursiveMutex();
+    }
     Serial.println("CanSDOQueue initialized");
 }
 
+void CanSDOQueue::lock() {
+    if (mutex) xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+}
+
+void CanSDOQueue::unlock() {
+    if (mutex) xSemaphoreGiveRecursive(mutex);
+}
+
+uint32_t CanSDOQueue::ToFixedPoint(double value) {
+    return (uint32_t)(int32_t)lround(value * 32.0);
+}
+
 void CanSDOQueue::Loop() {
+    lock();
     processQueue();
+    unlock();
 }
 
-void CanSDOQueue::ReadValue(int paramId, std::function<void(int32_t)> callback) {
+CanSDORequest* CanSDOQueue::makeRequest(CanSDORequest::Type type, int paramId) {
     CanSDORequest* request = new CanSDORequest();
-    request->type = CanSDORequest::READ;
+    request->type = type;
     request->state = CanSDORequest::PENDING;
     request->index = SDO_INDEX_PARAM_UID | (paramId >> 8);
     request->subIndex = paramId & 0xFF;
+    request->requestTime = millis();
+    return request;
+}
+
+bool CanSDOQueue::enqueue(CanSDORequest* request) {
+    lock();
+    if (pendingRequests.size() >= MAX_QUEUE_DEPTH) {
+        unlock();
+        delete request;
+        return false;
+    }
+    request->requestId = nextRequestId++;
+    pendingRequests.push(request);
+    unlock();
+    return true;
+}
+
+bool CanSDOQueue::ReadValue(int paramId, std::function<void(bool, int32_t)> callback) {
+    CanSDORequest* request = makeRequest(CanSDORequest::READ, paramId);
     request->readCallback = callback;
-    request->requestTime = millis();
-    request->retryCount = 0;
-    request->requestId = nextRequestId++;
-
-    pendingRequests.push(request);
-
-//    Serial.print("Queued READ request #");
-//    Serial.print(request->requestId);
-//    Serial.print(" for param ");
-//    Serial.println(paramId);
+    return enqueue(request);
 }
 
-void CanSDOQueue::WriteValue(int paramId, double value, std::function<void(int)> callback) {
-    CanSDORequest* request = new CanSDORequest();
-    request->type = CanSDORequest::WRITE;
-    request->state = CanSDORequest::PENDING;
-    request->index = SDO_INDEX_PARAM_UID | (paramId >> 8);
-    request->subIndex = paramId & 0xFF;
-    request->writeValue = (uint32_t)(value * 32);
+bool CanSDOQueue::WriteValue(int paramId, double value, std::function<void(int)> callback) {
+    CanSDORequest* request = makeRequest(CanSDORequest::WRITE, paramId);
+    request->writeValue = ToFixedPoint(value);
     request->writeCallback = callback;
-    request->requestTime = millis();
-    request->retryCount = 0;
-    request->requestId = nextRequestId++;
-
-    pendingRequests.push(request);
-
-//    Serial.print("Queued WRITE request #");
-//    Serial.print(request->requestId);
-//    Serial.print(" for param ");
-//    Serial.print(paramId);
-//    Serial.print(" = ");
-//    Serial.println(value);
+    return enqueue(request);
 }
 
-int32_t CanSDOQueue::ReadValueBlocking(int paramId, uint16_t timeoutMs) {
-    // Create request without callback
-    CanSDORequest* request = new CanSDORequest();
-    request->type = CanSDORequest::READ;
-    request->state = CanSDORequest::PENDING;
-    request->index = SDO_INDEX_PARAM_UID | (paramId >> 8);
-    request->subIndex = paramId & 0xFF;
-    request->readCallback = nullptr;
-    request->requestTime = millis();
-    request->retryCount = 0;
-    request->requestId = nextRequestId++;
+bool CanSDOQueue::ReadValueBlocking(int paramId, int32_t &rawValue, uint16_t timeoutMs) {
+    CanSDORequest* request = makeRequest(CanSDORequest::READ, paramId);
+    request->callerOwned = true;
 
-    pendingRequests.push(request);
-
-    // Wait for completion
-    unsigned long start = millis();
-    while (request->state == CanSDORequest::PENDING ||
-           request->state == CanSDORequest::IN_PROGRESS) {
-        if (millis() - start >= timeoutMs) {
-            // Timeout - remove from queue if still pending
-            return 0;
-        }
-        Loop();
-        delay(1);
+    lock();
+    size_t ahead = GetQueueDepth();
+    unlock();
+    if (timeoutMs == 0) {
+        timeoutMs = (uint16_t)min((uint32_t)60000, (uint32_t)WORST_CASE_MS * (ahead + 1) + 100);
+    }
+    if (!enqueue(request)) {
+        return false;  // queue full, request already deleted
     }
 
-    int32_t result = request->readValue;
-    return result;
+    unsigned long start = millis();
+    while (true) {
+        Loop();
+
+        lock();
+        CanSDORequest::State st = request->state;
+        if (st == CanSDORequest::COMPLETED || st == CanSDORequest::FAILED || st == CanSDORequest::TIMEOUT) {
+            bool ok = (st == CanSDORequest::COMPLETED);
+            if (ok) rawValue = request->readValue;
+            delete request;  // queue has already dropped its pointer (finishCurrent)
+            unlock();
+            return ok;
+        }
+        if (millis() - start >= timeoutMs) {
+            request->abandoned = true;  // queue deletes it when it gets to it
+            unlock();
+            return false;
+        }
+        unlock();
+        delay(1);
+    }
 }
 
 int CanSDOQueue::WriteValueBlocking(int paramId, double value, uint16_t timeoutMs) {
-    // Create request without callback
-    CanSDORequest* request = new CanSDORequest();
-    request->type = CanSDORequest::WRITE;
-    request->state = CanSDORequest::PENDING;
-    request->index = SDO_INDEX_PARAM_UID | (paramId >> 8);
-    request->subIndex = paramId & 0xFF;
-    request->writeValue = (uint32_t)(value * 32);
-    request->writeCallback = nullptr;
-    request->requestTime = millis();
-    request->retryCount = 0;
-    request->requestId = nextRequestId++;
+    CanSDORequest* request = makeRequest(CanSDORequest::WRITE, paramId);
+    request->writeValue = ToFixedPoint(value);
+    request->callerOwned = true;
 
-    pendingRequests.push(request);
-
-    // Wait for completion
-    unsigned long start = millis();
-    while (request->state == CanSDORequest::PENDING ||
-           request->state == CanSDORequest::IN_PROGRESS) {
-        if (millis() - start >= timeoutMs) {
-            // Timeout
-            return 3;  // CommError
-        }
-        Loop();
-        delay(1);
+    lock();
+    size_t ahead = GetQueueDepth();
+    unlock();
+    if (timeoutMs == 0) {
+        timeoutMs = (uint16_t)min((uint32_t)60000, (uint32_t)WORST_CASE_MS * (ahead + 1) + 100);
+    }
+    if (!enqueue(request)) {
+        return 3;  // CommError
     }
 
-    if (request->state == CanSDORequest::COMPLETED) {
-        return 0;  // Ok
-    } else if (request->state == CanSDORequest::FAILED) {
-        return request->writeResult;
-    } else {
-        return 3;  // CommError
+    unsigned long start = millis();
+    while (true) {
+        Loop();
+
+        lock();
+        CanSDORequest::State st = request->state;
+        if (st == CanSDORequest::COMPLETED || st == CanSDORequest::FAILED || st == CanSDORequest::TIMEOUT) {
+            int result = (st == CanSDORequest::COMPLETED) ? 0 : (st == CanSDORequest::FAILED ? request->writeResult : 3);
+            delete request;
+            unlock();
+            return result;
+        }
+        if (millis() - start >= timeoutMs) {
+            request->abandoned = true;
+            unlock();
+            return 3;  // CommError
+        }
+        unlock();
+        delay(1);
+    }
+}
+
+// Called with the lock held once currentRequest has reached COMPLETED/FAILED/TIMEOUT.
+void CanSDOQueue::finishCurrent() {
+    CanSDORequest* req = currentRequest;
+    currentRequest = nullptr;
+    state = IDLE;
+    if (!req) return;
+
+    if (!req->abandoned) {
+        if (req->type == CanSDORequest::READ && req->readCallback) {
+            req->readCallback(req->state == CanSDORequest::COMPLETED, req->readValue);
+        } else if (req->type == CanSDORequest::WRITE && req->writeCallback) {
+            int result = (req->state == CanSDORequest::COMPLETED) ? 0 : (req->state == CanSDORequest::FAILED ? req->writeResult : 3);
+            req->writeCallback(result);
+        }
+    }
+
+    // A blocking caller that is still waiting deletes its own request.
+    if (!req->callerOwned || req->abandoned) {
+        delete req;
     }
 }
 
@@ -141,30 +185,25 @@ void CanSDOQueue::processQueue() {
 
     switch (state) {
         case WAITING_FOR_RESPONSE: {
-            // Check for response
             twai_message_t inMessage;
-            bool foundResponse = false;
 
-            while (twai_receive(&inMessage, pdMS_TO_TICKS(0)) == ESP_OK) {
-                // Check if this is an SDO response
-                if (inMessage.identifier == (SDO_REP_ID_BASE | ZOMBIE_NODE_ID)) {
-                    // Check if it matches our current request
+            while (currentRequest && twai_receive(&inMessage, pdMS_TO_TICKS(0)) == ESP_OK) {
+                if (inMessage.identifier == (SDO_REP_ID_BASE | ZOMBIE_NODE_ID) && inMessage.data_length_code == 8) {
                     uint16_t responseIndex = inMessage.data[1] | (inMessage.data[2] << 8);
                     uint8_t responseSubIndex = inMessage.data[3];
 
-                    if (currentRequest &&
-                        responseIndex == currentRequest->index &&
+                    if (responseIndex == currentRequest->index &&
                         responseSubIndex == currentRequest->subIndex) {
                         handleResponse(inMessage);
-                        foundResponse = true;
-                        break;
+                        if (currentRequest->state != CanSDORequest::IN_PROGRESS) {
+                            finishCurrent();
+                        }
+                        return;
                     }
                 }
             }
 
-            if (foundResponse) {
-                state = IDLE;
-            } else if (now - stateStartTime >= REQUEST_TIMEOUT_MS) {
+            if (now - stateStartTime >= REQUEST_TIMEOUT_MS) {
                 handleTimeout();
             }
             break;
@@ -177,19 +216,19 @@ void CanSDOQueue::processQueue() {
             break;
 
         case IDLE:
-            // Clean up completed request
-            if (currentRequest) {
-                delete currentRequest;
-                currentRequest = nullptr;
-            }
-
-            // Process next pending request
-            if (!pendingRequests.empty()) {
-                currentRequest = pendingRequests.front();
+            // Process next pending request, dropping any a blocking caller gave up on
+            while (!pendingRequests.empty()) {
+                CanSDORequest* next = pendingRequests.front();
                 pendingRequests.pop();
+                if (next->abandoned) {
+                    delete next;
+                    continue;
+                }
+                currentRequest = next;
                 sendRequest(currentRequest);
                 state = WAITING_FOR_RESPONSE;
                 stateStartTime = now;
+                break;
             }
             break;
     }
@@ -197,15 +236,6 @@ void CanSDOQueue::processQueue() {
 
 void CanSDOQueue::sendRequest(CanSDORequest* request) {
     if (!request) return;
-
-//    Serial.print("Sending request #");
-//    Serial.print(request->requestId);
-//    Serial.print(" (");
-//    Serial.print(request->type == CanSDORequest::READ ? "READ" : "WRITE");
-//    Serial.print(") idx=0x");
-//    Serial.print(request->index, HEX);
-//    Serial.print(" sub=");
-//    Serial.println(request->subIndex);
 
     if (request->type == CanSDORequest::READ) {
         sendReadSDO(request->index, request->subIndex);
@@ -217,7 +247,7 @@ void CanSDOQueue::sendRequest(CanSDORequest* request) {
 }
 
 void CanSDOQueue::sendReadSDO(uint16_t index, uint8_t subIndex) {
-    twai_message_t outMessage;
+    twai_message_t outMessage = {};
     outMessage.extd = false;
     outMessage.identifier = 0x600 | ZOMBIE_NODE_ID;
     outMessage.data_length_code = 8;
@@ -225,16 +255,12 @@ void CanSDOQueue::sendReadSDO(uint16_t index, uint8_t subIndex) {
     outMessage.data[1] = index & 0xFF;
     outMessage.data[2] = (index >> 8) & 0xFF;
     outMessage.data[3] = subIndex;
-    outMessage.data[4] = 0;
-    outMessage.data[5] = 0;
-    outMessage.data[6] = 0;
-    outMessage.data[7] = 0;
 
     twai_transmit(&outMessage, pdMS_TO_TICKS(10));
 }
 
 void CanSDOQueue::sendWriteSDO(uint16_t index, uint8_t subIndex, uint32_t value) {
-    twai_message_t outMessage;
+    twai_message_t outMessage = {};
     outMessage.extd = false;
     outMessage.identifier = 0x600 | ZOMBIE_NODE_ID;
     outMessage.data_length_code = 8;
@@ -242,7 +268,7 @@ void CanSDOQueue::sendWriteSDO(uint16_t index, uint8_t subIndex, uint32_t value)
     outMessage.data[1] = index & 0xFF;
     outMessage.data[2] = (index >> 8) & 0xFF;
     outMessage.data[3] = subIndex;
-    *(uint32_t*)&outMessage.data[4] = value;
+    memcpy(&outMessage.data[4], &value, 4);
 
     twai_transmit(&outMessage, pdMS_TO_TICKS(10));
 }
@@ -253,91 +279,50 @@ void CanSDOQueue::handleResponse(const twai_message_t& message) {
     uint8_t command = message.data[0];
 
     if (command == SDO_RESPONSE_UPLOAD && currentRequest->type == CanSDORequest::READ) {
-        // Read response
-        currentRequest->readValue = *(int32_t*)&message.data[4];
+        int32_t v;
+        memcpy(&v, &message.data[4], 4);
+        currentRequest->readValue = v;
         currentRequest->state = CanSDORequest::COMPLETED;
         currentRequest->responseTime = millis();
-
-//        Serial.print("Request #");
-//        Serial.print(currentRequest->requestId);
-//        Serial.print(" completed: value = ");
-//        Serial.println(currentRequest->readValue);
-
-        if (currentRequest->readCallback) {
-            currentRequest->readCallback(currentRequest->readValue);
-        }
-
         completedRequests++;
 
     } else if (command == SDO_RESPONSE_DOWNLOAD && currentRequest->type == CanSDORequest::WRITE) {
-        // Write response - success
         currentRequest->writeResult = 0;  // Ok
         currentRequest->state = CanSDORequest::COMPLETED;
         currentRequest->responseTime = millis();
-//
-//        Serial.print("Request #");
-//        Serial.print(currentRequest->requestId);
-//        Serial.println(" write completed successfully");
-
-        if (currentRequest->writeCallback) {
-            currentRequest->writeCallback(0);  // Ok
-        }
-
         completedRequests++;
 
     } else if (command == SDO_ABORT) {
-        // Abort response
-        uint32_t abortCode = *(uint32_t*)&message.data[4];
+        uint32_t abortCode;
+        memcpy(&abortCode, &message.data[4], 4);
+        currentRequest->writeResult = (abortCode == SDO_ERR_RANGE) ? 1 : 2;  // ValueOutOfRange : UnknownIndex
         currentRequest->state = CanSDORequest::FAILED;
-
-//        Serial.print("Request #");
-//        Serial.print(currentRequest->requestId);
-//        Serial.print(" aborted with code 0x");
-//        Serial.println(abortCode, HEX);
-
-        int result = (abortCode == 0x06090030) ? 1 : 2;  // ValueOutOfRange : UnknownIndex
-
-        if (currentRequest->type == CanSDORequest::WRITE && currentRequest->writeCallback) {
-            currentRequest->writeCallback(result);
-        }
-
         failedRequests++;
     }
+    // Anything else (e.g. a stale reply of the wrong type) is ignored; the request stays in progress.
 }
 
 void CanSDOQueue::handleTimeout() {
-    if (!currentRequest) return;
+    if (!currentRequest) {
+        state = IDLE;
+        return;
+    }
 
-    if (currentRequest->retryCount < MAX_RETRIES) {
-//        Serial.print("Request #");
-//        Serial.print(currentRequest->requestId);
-//        Serial.print(" timeout, retry ");
-//        Serial.print(currentRequest->retryCount + 1);
-//        Serial.print("/");
-//        Serial.println(MAX_RETRIES);
-
+    if (currentRequest->retryCount < MAX_RETRIES && !currentRequest->abandoned) {
         state = RETRY_DELAY;
         stateStartTime = millis();
     } else {
-//        Serial.print("Request #");
-//        Serial.print(currentRequest->requestId);
-//        Serial.println(" failed after max retries");
-
         currentRequest->state = CanSDORequest::TIMEOUT;
-
-        if (currentRequest->type == CanSDORequest::READ && currentRequest->readCallback) {
-            currentRequest->readCallback(0);
-        } else if (currentRequest->type == CanSDORequest::WRITE && currentRequest->writeCallback) {
-            currentRequest->writeCallback(3);  // CommError
-        }
-
         timeoutRequests++;
-        state = IDLE;
+        finishCurrent();
     }
 }
 
 void CanSDOQueue::handleRetry() {
-    if (!currentRequest) return;
+    if (!currentRequest) {
+        state = IDLE;
+        return;
+    }
 
     currentRequest->retryCount++;
     sendRequest(currentRequest);
@@ -346,29 +331,40 @@ void CanSDOQueue::handleRetry() {
 }
 
 size_t CanSDOQueue::GetQueueDepth() {
-    return pendingRequests.size() + (currentRequest ? 1 : 0);
+    lock();
+    size_t depth = pendingRequests.size() + (currentRequest ? 1 : 0);
+    unlock();
+    return depth;
 }
 
 bool CanSDOQueue::IsBusy() {
-    return state != IDLE || !pendingRequests.empty();
+    lock();
+    bool busy = state != IDLE || currentRequest != nullptr || !pendingRequests.empty();
+    unlock();
+    return busy;
 }
 
 void CanSDOQueue::ClearQueue() {
-    // Clear pending requests
+    lock();
     while (!pendingRequests.empty()) {
         CanSDORequest* req = pendingRequests.front();
         pendingRequests.pop();
-        delete req;
+        if (req->callerOwned && !req->abandoned) {
+            req->state = CanSDORequest::TIMEOUT;  // waiting caller sees it and deletes it
+        } else {
+            delete req;
+        }
     }
 
-    // Cancel current request
     if (currentRequest) {
-        delete currentRequest;
+        currentRequest->state = CanSDORequest::TIMEOUT;
+        CanSDORequest* req = currentRequest;
         currentRequest = nullptr;
+        if (!req->callerOwned || req->abandoned) delete req;
     }
 
     state = IDLE;
-//    Serial.println("CanSDOQueue cleared");
+    unlock();
 }
 
 uint32_t CanSDOQueue::GetCompletedRequests() {

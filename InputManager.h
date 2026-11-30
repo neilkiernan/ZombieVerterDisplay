@@ -3,13 +3,7 @@
 
 #include "DisplayManager.h"
 #include <OneButton.h>     // https://github.com/mathertel/OneButton
-#include <RotaryEncoder.h> // https://github.com/mathertel/RotaryEncoder
 #include "pin_config.h"
-
-
-#define LV_BUTTON                _BV(0)
-#define LV_ENCODER_CW            _BV(1)
-#define LV_ENCODER_CCW           _BV(2)
 
 class InputManager
 {
@@ -20,7 +14,7 @@ class InputManager
 
    private:
       DisplayManager &displayManager;
-
+      long lastPosition = 0;
 };
 
 #endif

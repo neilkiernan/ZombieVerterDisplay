@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <math.h>
 #include "DisplayManager.h"
 #include "DataRetriever.h"
 #include "SerialCommandHandler.h"
@@ -27,172 +28,45 @@ DisplayManager::DisplayManager(CanSDO &canSDO) : canSDO(canSDO), serialCommandHa
 
 }
 
-void DisplayManager::UpdateData(int id, int value) {
+void DisplayManager::UpdateData(int id, float fvalue) {
   if (isEditing) {
     //dont update if in edit mode
     return;
   }
 
-  switch(id) {
-    case KWH_VALUE_ID:
-      // Only update if non-zero or if current value is 0 (initial state)
-      if (value != 0 || kwh == 0) {
-        kwh = value;
-      }
-      break;
-    case DIR_VALUE_ID:
-      dir = (int16_t)value;
-      break;
-    case BMS_T_MAX_VALUE_ID:
-      // Only update if non-zero or if current value is 0
-      if (value != 0 || batteryMaxTemp == 0) {
-        batteryMaxTemp = value;
-      }
-      break;
-    case SOC_VALUE_ID:
-      // Only update if non-zero or if current value is 0
-      if (value != 0 || stateOfCharge == 0) {
-        stateOfCharge = value;
-      }
-      break;
-    case MOTOR_TEMP_VALUE_ID:
-      // Temperature can legitimately be 0, so always update
-      motorTemp = value;
-      break;
-    case INVERTER_TEMP_VALUE_ID:
-      // Temperature can legitimately be 0, so always update
-      inverterTemp = value;
-      break;
-    case GEAR_PARAM_ID:
-      // Gear can be 0, but protect against flickering
-      if (value != 0 || gearSetting == 0) {
-        gearSetting = value;
-      }
-      break;
-    case MOTORS_ACTIVE_PARAM_ID:
-      // Motor setting can be 0, but protect against flickering
-      if (value != 0 || motorSetting == 0) {
-        motorSetting = value;
-      }
-      break;
-    case REGEN_MAX_PARAM_ID:
-      // Regen can be 0, so always update
-      regenSetting = (int16_t)value;
-      break;
-    case IDC_VALUE_ID:
-      // Current can be 0 (not charging/discharging), so always update
-      amps = (int16_t)value;
-      break;
-    case HEATREQ_PARAM_ID:
-      // Debug tracking for HeatReq
-//      if (debugLabel != nullptr) {
-//        static int updateCount = 0;
-//        static int lastValue = -1;
-//        static unsigned long lastDisplayUpdate = 0;
-//        updateCount++;
-//
-//        unsigned long now = millis();
-//
-//        // Check if this is from serial timeout or serial command
-//        const char* source = "CAN";
-//        if (serialCommandHandler != nullptr) {
-//          unsigned long lastTimeout = serialCommandHandler->GetLastTimeoutTime();
-//          unsigned long lastCmdTime = serialCommandHandler->GetLastCommandIdTime();
-//          int lastCmdId = serialCommandHandler->GetLastCommandId();
-//
-//          if (lastTimeout > 0 && (now - lastTimeout) < 500) {
-//            source = "TIMEOUT";
-//          } else if (lastCmdId == 155 && (now - lastCmdTime) < 500) {
-//            source = "SERIAL";
-//          }
-//        }
-//
-//        // Only update display every 200ms to reduce overhead
-//        if (now - lastDisplayUpdate >= 200) {
-//          char debugStr[80];
-//          snprintf(debugStr, sizeof(debugStr), "HR:%d #%d %s T:%lu",
-//                   value, updateCount, source, now / 1000);
-//          lv_label_set_text(debugLabel, debugStr);
-//          lastDisplayUpdate = now;
-//        }
+  // Failed reads are dropped before they get here, so a 0 is a real 0.
+  int value = (int)lroundf(fvalue);
 
-        // Log only actual value changes
-//        if (value != lastValue) {
-//          Serial.print("HeatReq: ");
-//          Serial.print(lastValue);
-//          Serial.print("->");
-//          Serial.print(value);
-//          Serial.print(" (");
-//          Serial.print(source);
-//          Serial.println(")");
-//          lastValue = value;
-//        }
- //     }
-      break;
+  switch(id) {
+    case KWH_VALUE_ID:           kwh = value; break;
+    case DIR_VALUE_ID:           dir = value; break;
+    case BMS_T_MAX_VALUE_ID:     batteryMaxTemp = value; break;
+    case SOC_VALUE_ID:           stateOfCharge = value; break;
+    case MOTOR_TEMP_VALUE_ID:    motorTemp = value; break;
+    case INVERTER_TEMP_VALUE_ID: inverterTemp = value; break;
+    case GEAR_PARAM_ID:          gearSetting = value; break;
+    case MOTORS_ACTIVE_PARAM_ID: motorSetting = value; break;
+    case REGEN_MAX_PARAM_ID:     regenSetting = (int16_t)value; break;
+    case IDC_VALUE_ID:           amps = value; break;
   }
 }
 
-void DisplayManager::UpdateSpotParameterData(int id, int value) {
+void DisplayManager::UpdateSpotParameterData(int id, float value) {
   // Find the spot parameter with matching ID and update its value
   for (int i = 0; i < spotParameterCount; i++) {
     if (spotParameters[i].id == id) {
-      spotParameters[i].value = (float)value;
+      spotParameters[i].value = value;
       break;
     }
   }
 }
 
-void DisplayManager::UpdateParameterData(int id, int value) {
-  // Debug tracking for HeatReq (ID 155)
-//  if (id == HEATREQ_PARAM_ID && debugLabel != nullptr) {
-//    static int updateCount = 0;
-//    static int lastValue = -1;
-//    static unsigned long lastDisplayUpdate = 0;
-//    updateCount++;
-//
-//    unsigned long now = millis();
-//
-//    // Check if this is from serial timeout or serial command
-//    const char* source = "CAN";
-//    if (serialCommandHandler != nullptr) {
-//      unsigned long lastTimeout = serialCommandHandler->GetLastTimeoutTime();
-//      unsigned long lastCmdTime = serialCommandHandler->GetLastCommandIdTime();
-//      int lastCmdId = serialCommandHandler->GetLastCommandId();
-//
-//      if (lastTimeout > 0 && (now - lastTimeout) < 500) {
-//        source = "TIMEOUT";
-//      } else if (lastCmdId == 155 && (now - lastCmdTime) < 500) {
-//        source = "SERIAL";
-//      }
-//    }
-
-    // Only update display every 200ms to reduce overhead
-//    if (now - lastDisplayUpdate >= 200) {
-//      char debugStr[80];
-//      snprintf(debugStr, sizeof(debugStr), "HR:%d #%d %s T:%lu",
-//               value, updateCount, source, now / 1000);
-//      lv_label_set_text(debugLabel, debugStr);
-//      lastDisplayUpdate = now;
-//    }
-
-    // Log only actual value changes
-//    if (value != lastValue) {
-//      Serial.print("HeatReq: ");
-//      Serial.print(lastValue);
-//      Serial.print("->");
-//      Serial.print(value);
-//      Serial.print(" (");
-//      Serial.print(source);
-//      Serial.println(")");
-//      lastValue = value;
-//    }
- // }
-
+void DisplayManager::UpdateParameterData(int id, float value) {
   // Find the parameter with matching ID and update its value (only if not editing)
   if (!isEditingParam) {
     for (int i = 0; i < parameterCount; i++) {
       if (parameters[i].id == id) {
-        parameters[i].value = (float)value;
+        parameters[i].value = value;
         break;
       }
     }
@@ -400,6 +274,23 @@ void DisplayManager::Flusher( lv_disp_drv_t *disp, const lv_area_t *area, lv_col
 }
 
 
+// Only switch screens when the target changes. Reloading the same screen every loop
+// forces LVGL to redraw it continuously and starves input handling.
+void DisplayManager::loadScreen(lv_obj_t* screen) {
+  if (screen != nullptr && lv_scr_act() != screen) {
+    lv_disp_load_scr(screen);
+  }
+}
+
+// Only set label text when it actually changes (each set reallocates and invalidates the label).
+void DisplayManager::setText(lv_obj_t* label, const char* text) {
+  if (label == nullptr || text == nullptr) return;
+  const char* current = lv_label_get_text(label);
+  if (current == nullptr || strcmp(current, text) != 0) {
+    lv_label_set_text(label, text);
+  }
+}
+
 void DisplayManager::Setup() {
 
   pinMode(PIN_POWER_ON, OUTPUT);
@@ -516,82 +407,82 @@ void DisplayManager::Setup() {
 }
 
 void DisplayManager::Screen1Refresh() {
-    lv_disp_load_scr(ui_Screen1);
+    loadScreen(ui_Screen1);
 
-    char str[10];
+    char str[12];
     itoa( kwh, str, 10 );
-    lv_label_set_text(ui_kwhValue, str);
+    setText(ui_kwhValue, str);
 
     itoa(stateOfCharge, str, 10 );
-    lv_label_set_text(ui_socValue, str);
+    setText(ui_socValue, str);
 
     lv_arc_set_value(ui_socArc, stateOfCharge);
 
     itoa(amps * -1 , str, 10 );
-    lv_label_set_text(ui_ampsValue, str);
+    setText(ui_ampsValue, str);
     lv_arc_set_value(ui_ampsArc, amps * -1);
 
 //    Serial.print("dir: ");
 //    Serial.println(dir);
     if (dir == 1) {
-      lv_label_set_text(ui_Label18, "D");
+      setText(ui_Label18, "D");
     } else if (dir == -1) {
-      lv_label_set_text(ui_Label18, "R");
+      setText(ui_Label18, "R");
     } else {
-      lv_label_set_text(ui_Label18, "N");
+      setText(ui_Label18, "N");
     }
 
     char format[] = "%d C";
 //    Serial.print("BAt: ");
 //    Serial.println(batteryAveTemp);
-    sprintf(str, format, batteryMaxTemp);
-    lv_label_set_text(ui_batteryTempValue, str);
+    snprintf(str, sizeof(str), format, batteryMaxTemp);
+    setText(ui_batteryTempValue, str);
 
 }
 
 void DisplayManager::Screen2Refresh() {
-    lv_disp_load_scr(ui_Screen2);
+    loadScreen(ui_Screen2);
 
-    char str[8];
+    char str[12];
     itoa(motorTemp, str, 10 );
-    lv_label_set_text(ui_motorTempValue, str);
+    setText(ui_motorTempValue, str);
     lv_arc_set_value(ui_motorTempArc, motorTemp);
 
     itoa(inverterTemp, str, 10 );
-    lv_label_set_text(ui_inverterTempValue, str);
+    setText(ui_inverterTempValue, str);
     lv_arc_set_value(ui_inverterTempArc, inverterTemp);
 
 }
 
 void DisplayManager::Screen3Refresh() {
-    lv_disp_load_scr( ui_Screen3);
+    loadScreen( ui_Screen3);
     if (gearSetting == 0) {
-      lv_label_set_text(ui_Label8, "LOW");
+      setText(ui_Label8, "LOW");
     } else if (gearSetting == 1) {
-      lv_label_set_text(ui_Label8, "HIGH");
+      setText(ui_Label8, "HIGH");
     } else if (gearSetting == 2) {
-      lv_label_set_text(ui_Label8, "AUTO");
+      setText(ui_Label8, "AUTO");
     }
 }
 
 void DisplayManager::Screen4Refresh() {
-    lv_disp_load_scr(ui_Screen4);
+    loadScreen(ui_Screen4);
     if (motorSetting == 0) {
-      lv_label_set_text(ui_Label12, "MG1+MG2");
+      setText(ui_Label12, "MG1+MG2");
     } else if (motorSetting == 1) {
-      lv_label_set_text(ui_Label12, "MG1");
+      setText(ui_Label12, "MG1");
     } else if (motorSetting == 2) {
-      lv_label_set_text(ui_Label12, "MG2");
+      setText(ui_Label12, "MG2");
     } else if (motorSetting == 3) {
-      lv_label_set_text(ui_Label12, "BLEND");
+      setText(ui_Label12, "BLEND");
     }
 }
 
 void DisplayManager::Screen5Refresh() {
-    lv_disp_load_scr(ui_Screen5);
-    char str[4];
+    loadScreen(ui_Screen5);
+    char str[12];
     itoa( regenSetting, str, 10 );
-    lv_label_set_text(ui_Label16, str);
+    setText(ui_Label16, str);
 }
 
 void DisplayManager::Loop() {
@@ -610,10 +501,18 @@ void DisplayManager::Loop() {
 //    }
 //  }
 
-  // Auto-hide error message after timeout
-  if (errorMessageShown && (millis() - errorDisplayStart) > errorDisplayDuration) {
-    errorMessageShown = false;
-    // Return to previous screen - just refresh current screen
+  // Keep the message on screen until it times out, then fall through to the normal screen
+  if (errorMessageShown) {
+    if ((millis() - errorDisplayStart) > (unsigned long)errorDisplayDuration) {
+      errorMessageShown = false;
+    } else {
+      return;
+    }
+  }
+
+  // The progress screen owns the display while a fetch/update runs
+  if (loadingShown) {
+    return;
   }
 
   if (screenIndex == BATTERYINFOSCREEN) {
@@ -754,9 +653,7 @@ void DisplayManager::PreviousSpotParameter() {
 }
 
 int DisplayManager::GetCurrentSpotParameterId() {
-  Serial.println("GetCurrentSpotParameterId");
   if (spotParameterCount > 0 && currentSpotParameterIndex < spotParameterCount) {
-    Serial.println(spotParameters[currentSpotParameterIndex].id);
     return spotParameters[currentSpotParameterIndex].id;
   }
   return -1;
@@ -788,14 +685,14 @@ void DisplayManager::ParamsMainRefresh() {
 
     // Title
     titleLabel = lv_label_create(paramsScreen);
-    lv_label_set_text(titleLabel, "PARAMETERS");
+    setText(titleLabel, "PARAMETERS");
     lv_obj_set_style_text_font(titleLabel, &lv_font_montserrat_44, 0);
     lv_obj_set_style_text_color(titleLabel, lv_color_white(), 0);
     lv_obj_align(titleLabel, LV_ALIGN_TOP_MID, 0, 20);
 
     // Instructions
     instructionLabel = lv_label_create(paramsScreen);
-    lv_label_set_text(instructionLabel, "Rotate: Navigate\nClick: Enter\nDouble-Click: Exit");
+    setText(instructionLabel, "Rotate: Navigate\nClick: Enter\nDouble-Click: Exit");
     lv_obj_set_style_text_font(instructionLabel, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(instructionLabel, lv_color_white(), 0);
     lv_obj_set_style_text_align(instructionLabel, LV_TEXT_ALIGN_CENTER, 0);
@@ -803,7 +700,7 @@ void DisplayManager::ParamsMainRefresh() {
     lv_obj_set_y( instructionLabel, 40 );
   }
 
-  lv_disp_load_scr(paramsScreen);
+  loadScreen(paramsScreen);
 }
 
 
@@ -819,14 +716,14 @@ void DisplayManager::SpotParameterMainRefresh() {
     
     // Title
     titleLabel = lv_label_create(settingsScreen);
-    lv_label_set_text(titleLabel, "Spot Params");
+    setText(titleLabel, "Spot Params");
     lv_obj_set_style_text_font(titleLabel, &lv_font_montserrat_44, 0);
     lv_obj_set_style_text_color(titleLabel, lv_color_white(), 0);
     lv_obj_align(titleLabel, LV_ALIGN_TOP_MID, 0, 20);
     
     // Instructions
     instructionLabel = lv_label_create(settingsScreen);
-    lv_label_set_text(instructionLabel, "Rotate: Navigate\nClick: Enter\nDouble-Click: Exit");
+    setText(instructionLabel, "Rotate: Navigate\nClick: Enter\nDouble-Click: Exit");
     lv_obj_set_style_text_font(instructionLabel, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(instructionLabel, lv_color_white(), 0);
     lv_obj_set_style_text_align(instructionLabel, LV_TEXT_ALIGN_CENTER, 0);
@@ -834,7 +731,7 @@ void DisplayManager::SpotParameterMainRefresh() {
     lv_obj_set_y( instructionLabel, 40 );
   }
   
-  lv_disp_load_scr(settingsScreen);
+  loadScreen(settingsScreen);
 }
 
 void DisplayManager::SettingsMainRefresh() {
@@ -885,7 +782,7 @@ void DisplayManager::SettingsMainRefresh() {
   // Show different content based on whether we're in settings menu or entry screen
   if (inSettingsMenu) {
     // In settings menu - show options
-    lv_label_set_text(titleLabel, "SETTINGS");
+    setText(titleLabel, "SETTINGS");
     lv_obj_set_style_text_font(titleLabel, &lv_font_montserrat_28, 0);
     lv_obj_align(titleLabel, LV_ALIGN_TOP_MID, 0, 10);
 
@@ -901,25 +798,25 @@ void DisplayManager::SettingsMainRefresh() {
 
     // Update selection indicator
     if (settingsMenuOption == 0) {
-      lv_label_set_text(rotateLabel, "> Rotate Screen");
-      lv_label_set_text(fetchLabel, "  Fetch Parameters");
-      lv_label_set_text(serialRelayLabel, relayText);
+      setText(rotateLabel, "> Rotate Screen");
+      setText(fetchLabel, "  Fetch Parameters");
+      setText(serialRelayLabel, relayText);
     } else if (settingsMenuOption == 1) {
-      lv_label_set_text(rotateLabel, "  Rotate Screen");
-      lv_label_set_text(fetchLabel, "> Fetch Parameters");
-      lv_label_set_text(serialRelayLabel, relayText);
+      setText(rotateLabel, "  Rotate Screen");
+      setText(fetchLabel, "> Fetch Parameters");
+      setText(serialRelayLabel, relayText);
     } else {
-      lv_label_set_text(rotateLabel, "  Rotate Screen");
-      lv_label_set_text(fetchLabel, "  Fetch Parameters");
+      setText(rotateLabel, "  Rotate Screen");
+      setText(fetchLabel, "  Fetch Parameters");
       snprintf(relayText, sizeof(relayText), "> Serial Relay [%s]", relayState);
-      lv_label_set_text(serialRelayLabel, relayText);
+      setText(serialRelayLabel, relayText);
     }
 
     // Hide instructions to prevent overlap with menu items
     lv_obj_add_flag(instructionLabel, LV_OBJ_FLAG_HIDDEN);
   } else {
     // Entry screen - show title and instructions
-    lv_label_set_text(titleLabel, "SETTINGS");
+    setText(titleLabel, "SETTINGS");
     lv_obj_set_style_text_font(titleLabel, &lv_font_montserrat_44, 0);
     lv_obj_align(titleLabel, LV_ALIGN_TOP_MID, 0, 20);
 
@@ -930,12 +827,12 @@ void DisplayManager::SettingsMainRefresh() {
 
     // Show instructions on entry screen
     lv_obj_clear_flag(instructionLabel, LV_OBJ_FLAG_HIDDEN);
-    lv_label_set_text(instructionLabel, "Click: Enter\nDouble-Click: Exit");
+    setText(instructionLabel, "Click: Enter\nDouble-Click: Exit");
     lv_obj_set_style_text_font(instructionLabel, &lv_font_montserrat_20, 0);
     lv_obj_align(instructionLabel, LV_ALIGN_CENTER, 0, 40);
   }
 
-  lv_disp_load_scr(settingsScreen);
+  loadScreen(settingsScreen);
 }
 
 void DisplayManager::ParameterScreenRefresh() {
@@ -953,7 +850,7 @@ void DisplayManager::ParameterScreenRefresh() {
     
     // Parameter name
     nameLabel = lv_label_create(paramScreen);
-    lv_label_set_text(nameLabel, "Loading...");
+    setText(nameLabel, "Loading...");
     lv_obj_set_style_text_font(nameLabel, &lv_font_montserrat_26, 0);
     lv_obj_set_style_text_color(nameLabel, lv_color_white(), 0);
     lv_obj_align(nameLabel, LV_ALIGN_TOP_MID, 0, 10);
@@ -961,21 +858,21 @@ void DisplayManager::ParameterScreenRefresh() {
     
     // Value
     valueLabel = lv_label_create(paramScreen);
-    lv_label_set_text(valueLabel, "0.00");
+    setText(valueLabel, "0.00");
     lv_obj_set_style_text_font(valueLabel, &lv_font_montserrat_48, 0);
     lv_obj_set_style_text_color(valueLabel, lv_color_make(0, 255, 0), 0);
     lv_obj_align(valueLabel, LV_ALIGN_CENTER, 0, 0);
     
     // Info (range, default, etc.)
     infoLabel = lv_label_create(paramScreen);
-    lv_label_set_text(infoLabel, "");
+    setText(infoLabel, "");
 //    lv_obj_set_style_text_font(infoLabel, &lv_font_montserrat_14, 0);
 //    lv_obj_set_style_text_color(infoLabel, lv_color_make(150, 150, 150), 0);
 //    lv_obj_align(infoLabel, LV_ALIGN_CENTER, 0, 30);
     
     // Navigation info
     navigationLabel = lv_label_create(paramScreen);
-    lv_label_set_text(navigationLabel, "Rotate: Next/Prev | Click: Edit | Double-Click: Exit");
+    setText(navigationLabel, "Rotate: Next/Prev | Click: Edit | Double-Click: Exit");
     lv_obj_set_style_text_font(navigationLabel, &lv_font_montserrat_10, 0);
     lv_obj_set_style_text_color(navigationLabel, lv_color_make(100, 100, 100), 0);
     lv_obj_align(navigationLabel, LV_ALIGN_BOTTOM_MID, 0, -5);
@@ -986,7 +883,7 @@ void DisplayManager::ParameterScreenRefresh() {
     Parameter &param = parameters[currentParameterIndex];
     
     // Update parameter name
-    lv_label_set_text(nameLabel, param.name);
+    setText(nameLabel, param.name);
     
     
     // Update value with unit - use temporary value if editing
@@ -1007,7 +904,7 @@ void DisplayManager::ParameterScreenRefresh() {
       }
     }
     
-    lv_label_set_text(valueLabel, valueStr);
+    setText(valueLabel, valueStr);
     
     // Change color to indicate edit mode
     if (isEditingParam) {
@@ -1020,7 +917,7 @@ void DisplayManager::ParameterScreenRefresh() {
 //    char infoStr[128];
 //    snprintf(infoStr, sizeof(infoStr), "Range: %.1f - %.1f\nDefault: %.1f | ID: %d", 
 //             param.minimum, param.maximum, param.defaultValue, param.id);
-//    lv_label_set_text(infoLabel, infoStr);
+//    setText(infoLabel, infoStr);
     
     // Show current position and editing instructions
     char navStr[128];
@@ -1030,19 +927,19 @@ void DisplayManager::ParameterScreenRefresh() {
       snprintf(navStr, sizeof(navStr), "Parameter %d/%d | Click: Edit | Double-Click: Exit", 
                currentParameterIndex + 1, parameterCount);
     }
-    lv_label_set_text(navigationLabel, navStr);
+    setText(navigationLabel, navStr);
     
     // Remember the last parameter index
     lastParameterIndex = currentParameterIndex;
   } else if (parameterCount == 0) {
     // No parameters loaded
-    lv_label_set_text(nameLabel, "No Parameters");
-    lv_label_set_text(valueLabel, "Check JSON file");
-    lv_label_set_text(infoLabel, "");
-    lv_label_set_text(navigationLabel, "Double-Click: Exit");
+    setText(nameLabel, "No Parameters");
+    setText(valueLabel, "Check JSON file");
+    setText(infoLabel, "");
+    setText(navigationLabel, "Double-Click: Exit");
   }
   
-  lv_disp_load_scr(paramScreen);
+  loadScreen(paramScreen);
 }
 
 void DisplayManager::SpotParameterScreenRefresh() {
@@ -1062,14 +959,14 @@ void DisplayManager::SpotParameterScreenRefresh() {
     
     // Title - smaller and moved up
     titleLabel = lv_label_create(spotParamScreen);
-    lv_label_set_text(titleLabel, "SPOT PARAMS");
+    setText(titleLabel, "SPOT PARAMS");
     lv_obj_set_style_text_font(titleLabel, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(titleLabel, lv_color_white(), 0);
     lv_obj_align(titleLabel, LV_ALIGN_TOP_MID, 0, 2);
     
     // Parameter name - smaller font, positioned higher
     nameLabel = lv_label_create(spotParamScreen);
-    lv_label_set_text(nameLabel, "Loading...");
+    setText(nameLabel, "Loading...");
     lv_obj_set_style_text_font(nameLabel, &lv_font_montserrat_32, 0);
     lv_obj_set_style_text_color(nameLabel, lv_color_white(), 0);
     lv_obj_set_style_text_align(nameLabel, LV_TEXT_ALIGN_CENTER, 0);
@@ -1077,7 +974,7 @@ void DisplayManager::SpotParameterScreenRefresh() {
     
     // Value - much larger font, centered
     valueLabel = lv_label_create(spotParamScreen);
-    lv_label_set_text(valueLabel, "0.00");
+    setText(valueLabel, "0.00");
     lv_obj_set_style_text_font(valueLabel, &lv_font_montserrat_46, 0);
     lv_obj_set_style_text_color(valueLabel, lv_color_make(0, 255, 0), 0);
     lv_obj_set_style_text_align(valueLabel, LV_TEXT_ALIGN_CENTER, 0);
@@ -1085,7 +982,7 @@ void DisplayManager::SpotParameterScreenRefresh() {
     
     // Unit - positioned closer to value
     unitLabel = lv_label_create(spotParamScreen);
-    lv_label_set_text(unitLabel, "");
+    setText(unitLabel, "");
     lv_obj_set_style_text_font(unitLabel, &lv_font_montserrat_22, 0);
     lv_obj_set_style_text_color(unitLabel, lv_color_make(150, 150, 150), 0);
     lv_obj_set_style_text_align(unitLabel, LV_TEXT_ALIGN_CENTER, 0);
@@ -1098,7 +995,7 @@ void DisplayManager::SpotParameterScreenRefresh() {
     Parameter &param = spotParameters[currentSpotParameterIndex];
     
     // Update parameter name
-    lv_label_set_text(nameLabel, param.name);
+    setText(nameLabel, param.name);
     
     // Update value and unit - parse if contains = sign
     char valueStr[64];
@@ -1153,22 +1050,20 @@ void DisplayManager::SpotParameterScreenRefresh() {
       displayUnit[sizeof(displayUnit) - 1] = '\0';
     }
     
-    lv_label_set_text(valueLabel, valueStr);
-    lv_label_set_text(unitLabel, displayUnit);
+    setText(valueLabel, valueStr);
+    setText(unitLabel, displayUnit);
     
     
     // Remember the last parameter index
     lastSpotParameterIndex = currentSpotParameterIndex;
   } else if (spotParameterCount == 0) {
     // No spot parameters loaded
-    lv_label_set_text(nameLabel, "No Spot Parameters");
-    lv_label_set_text(valueLabel, "Check JSON file");
-    lv_label_set_text(unitLabel, "");
-    lv_label_set_text(idLabel, "");
-    lv_label_set_text(navigationLabel, "Double-Click: Exit");
+    setText(nameLabel, "No Spot Parameters");
+    setText(valueLabel, "Check JSON file");
+    setText(unitLabel, "Double-Click: Exit");
   }
   
-  lv_disp_load_scr(spotParamScreen);
+  loadScreen(spotParamScreen);
 }
 
 // Utility function to parse unit values (e.g., "0=None, 1=BMW" -> for value 1, returns "BMW")
@@ -1242,15 +1137,21 @@ void DisplayManager::ShowLoadingScreen(const char* message, int progress) {
   }
 
   // Update message and progress
-  lv_label_set_text(loadingLabel, message);
+  setText(loadingLabel, message);
   lv_bar_set_value(loadingBar, progress, LV_ANIM_OFF);
 
   // Load the screen
-  lv_scr_load(loadingScreen);
+  loadingShown = true;
+  loadScreen(loadingScreen);
 }
 
 void DisplayManager::HideLoadingScreen() {
+  loadingShown = false;
   if (loadingScreen != nullptr) {
+    // Never delete the active screen: move off it first
+    if (lv_scr_act() == loadingScreen) {
+      lv_disp_load_scr(ui_Screen1);
+    }
     lv_obj_del(loadingScreen);
     loadingScreen = nullptr;
     loadingLabel = nullptr;
@@ -1366,7 +1267,7 @@ void DisplayManager::ShowErrorMessage(const char* title, const char* message, in
   }
 
   // Show the screen and set timeout
-  lv_scr_load(errorScreen);
+  loadScreen(errorScreen);
   errorDisplayStart = millis();
   errorDisplayDuration = displayTimeMs;
   errorMessageShown = true;

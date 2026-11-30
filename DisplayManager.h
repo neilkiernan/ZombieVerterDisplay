@@ -54,9 +54,9 @@ class DisplayManager
       void ProcessClickInput();
       void ProcessDoubleClickInput();
       int GetScreenIndex();
-      void UpdateData(int id, int value);
-      void UpdateSpotParameterData(int id, int value);
-      void UpdateParameterData(int id, int value);
+      void UpdateData(int id, float value);
+      void UpdateSpotParameterData(int id, float value);
+      void UpdateParameterData(int id, float value);
       int GetCurrentParameterId();
       void LoadParameters();
       void EnterSettingsMode();
@@ -117,6 +117,9 @@ class DisplayManager
       lv_obj_t* loadingLabel = nullptr;
       lv_obj_t* loadingBar = nullptr;
 
+      // True while the fetch/update progress screen is up; normal screens are not refreshed
+      bool loadingShown = false;
+
       // Error message tracking
       unsigned long errorDisplayStart = 0;
       int errorDisplayDuration = 0;
@@ -128,6 +131,8 @@ class DisplayManager
       // LED strip for debugging
       static APA102<PIN_APA102_DI, PIN_APA102_CLK> ledStrip;
 
+      void loadScreen(lv_obj_t* screen);
+      static void setText(lv_obj_t* label, const char* text);
       void Screen1Refresh();
       void Screen2Refresh();
       void Screen3Refresh();

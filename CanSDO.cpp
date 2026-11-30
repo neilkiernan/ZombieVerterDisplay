@@ -12,6 +12,7 @@ CanSDO::CanSDO() : state(IDLE), toggleBit(false), jsonFetchTimeout(0), segmentCo
                     vcuUpdateProgressPercent(0) {
   serial[0] = serial[1] = serial[2] = serial[3] = 0;
   jsonFileName[0] = '\0';
+  vcuUpdateFileName[0] = '\0';
   vcuUpdateProgressMessage[0] = '\0';
 }
 
@@ -63,7 +64,7 @@ void CanSDO::setValueSdo(uint16_t index, uint8_t subIndex, uint32_t value) {
 CanSDO::SetResult CanSDO::SetValue(int id, double value) {
   if (state != IDLE) return CommError;
 
-  // Delegate to the SDO queue (blocking mode for backward compatibility)
+  // Delegate to the SDO queue (blocking; mutex protected so safe from the web task)
   int result = sdoQueue.WriteValueBlocking(id, value);
   return (SetResult)result;
 }
@@ -85,14 +86,42 @@ void CanSDO::requestSdoElement(uint16_t index, uint8_t subIndex) {
 }
 
 double CanSDO::GetValue(int id) {
-  if (state != IDLE) return 0;
+  double value = 0;
+  TryGetValue(id, value);
+  return value;
+}
 
-  // Delegate to the SDO queue (blocking mode for backward compatibility)
-  int32_t result = sdoQueue.ReadValueBlocking(id);
-  return ((double)result) / 32;
+bool CanSDO::TryGetValue(int id, double &value) {
+  if (state != IDLE) return false;
+
+  int32_t raw = 0;
+  if (!sdoQueue.ReadValueBlocking(id, raw)) return false;
+  value = ((double)raw) / 32;
+  return true;
+}
+
+void CanSDO::RequestJsonFetch() {
+  jsonFetchRequested = true;
+}
+
+void CanSDO::RequestVcuUpdate(const char* fileName) {
+  strncpy(vcuUpdateFileName, fileName, sizeof(vcuUpdateFileName) - 1);
+  vcuUpdateFileName[sizeof(vcuUpdateFileName) - 1] = '\0';
+  vcuUpdateRequested = true;
 }
 
 void CanSDO::Loop() {
+  // Start work requested from the web server task here, on the main loop, so the
+  // CAN state machine is only ever driven from one task.
+  if (jsonFetchRequested) {
+    jsonFetchRequested = false;
+    StartJsonFetch();
+  }
+  if (vcuUpdateRequested) {
+    vcuUpdateRequested = false;
+    StartVcuUpdate(vcuUpdateFileName);
+  }
+
   // Process SDO queue when idle
   if (state == IDLE) {
     sdoQueue.Loop();
