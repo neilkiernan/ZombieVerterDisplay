@@ -8,6 +8,7 @@
 #include "ui.h"
 #include "pin_config.h"
 #include "Globals.h"
+#include "Settings.h"
 #include "FS.h"
 #include "SPIFFS.h"
 #include <ArduinoJson.h>
@@ -23,6 +24,7 @@ extern void flushThunk( lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *
 
 // External reference to global paramsDoc from main ino file
 extern DynamicJsonDocument paramsDoc;
+extern void ApplyWifiSetting();
 
 DisplayManager::DisplayManager(CanSDO &canSDO) : canSDO(canSDO), serialCommandHandler(nullptr) {
 
@@ -86,7 +88,7 @@ int DisplayManager::GetScreenIndex() {
 
 void DisplayManager::ProcessClockwiseInput() {
     if (screenIndex == SETTINGSMAINSCREEN && inSettingsMenu) {
-      settingsMenuOption = (settingsMenuOption + 1) % 3;
+      settingsMenuOption = (settingsMenuOption + 1) % SETTINGS_OPTION_COUNT;
     } else if (screenIndex == PARAMETERSCREEN && !isEditingParam) {
       NextParameter();
     } else if (screenIndex == PARAMETERSCREEN && isEditingParam && parameterCount > 0) {
@@ -111,7 +113,7 @@ void DisplayManager::ProcessClockwiseInput() {
 
 void DisplayManager::ProcessAnticlockwiseInput() {
       if (screenIndex == SETTINGSMAINSCREEN && inSettingsMenu) {
-        settingsMenuOption = (settingsMenuOption - 1 + 3) % 3;
+        settingsMenuOption = (settingsMenuOption - 1 + SETTINGS_OPTION_COUNT) % SETTINGS_OPTION_COUNT;
       } else if (screenIndex == PARAMETERSCREEN && !isEditingParam) {
         PreviousParameter();
       } else if (screenIndex == PARAMETERSCREEN && isEditingParam && parameterCount > 0) {
@@ -143,54 +145,25 @@ void DisplayManager::ProcessClickInput() {
       // Execute selected action
       if (settingsMenuOption == 0) {
         // Rotate screen - toggle between 0° and 180°
-        if (currentRotation == 1) {
-          currentRotation = 3;  // Switch to 180°
-        } else {
-          currentRotation = 1;  // Switch to 0°
-        }
+        currentRotation = (currentRotation == 1) ? 3 : 1;
         tft.setRotation(currentRotation);
-
-        // Save to settings.json
-        DynamicJsonDocument settingsDoc(1024);
-        int degreesRotation = (currentRotation == 1) ? 0 : 180;
-        settingsDoc["rotation"] = degreesRotation;
-
-        fs::File file = SPIFFS.open("/settings.json", "w");
-        if (file) {
-          serializeJson(settingsDoc, file);
-          file.close();
-        }
+        settings.rotation = (currentRotation == 1) ? 0 : 180;
+        SaveSettings();
       } else if (settingsMenuOption == 1) {
         // Fetch parameters from VCU
         canSDO.StartJsonFetch();
       } else if (settingsMenuOption == 2) {
         // Toggle serial relay
         if (serialCommandHandler != nullptr) {
-          bool currentState = serialCommandHandler->IsEnabled();
-          serialCommandHandler->SetEnabled(!currentState);
-
-          // Save to settings.json
-          DynamicJsonDocument settingsDoc(1024);
-
-          // Load existing settings first
-          if (SPIFFS.exists("/settings.json")) {
-            fs::File readFile = SPIFFS.open("/settings.json", "r");
-            if (readFile) {
-              deserializeJson(settingsDoc, readFile);
-              readFile.close();
-            }
-          }
-
-          // Update serial relay setting
-          settingsDoc["serialRelayEnabled"] = !currentState;
-
-          // Save back
-          fs::File file = SPIFFS.open("/settings.json", "w");
-          if (file) {
-            serializeJson(settingsDoc, file);
-            file.close();
-          }
+          settings.serialRelayEnabled = !serialCommandHandler->IsEnabled();
+          serialCommandHandler->SetEnabled(settings.serialRelayEnabled);
+          SaveSettings();
         }
+      } else if (settingsMenuOption == 3) {
+        // Toggle WiFi access point
+        settings.wifiEnabled = !settings.wifiEnabled;
+        SaveSettings();
+        ApplyWifiSetting();
       }
     } else if (screenIndex == PARAMSMAINSCREEN) {
       // Enter parameter navigation mode
@@ -216,6 +189,18 @@ void DisplayManager::ProcessClickInput() {
     }
 }
 
+// Show why a write from the knob didn't happen. Returns true if it was written.
+bool DisplayManager::reportWrite(int result) {
+  switch (result) {
+    case CanSDO::Ok:              return true;
+    case CanSDO::Locked:          ShowErrorMessage("Locked", "VCU is in Run/Precharge\nor not responding", 2500); break;
+    case CanSDO::ValueOutOfRange: ShowErrorMessage("Rejected", "Value out of range", 2500); break;
+    case CanSDO::UnknownIndex:    ShowErrorMessage("Rejected", "Unknown parameter", 2500); break;
+    default:                      ShowErrorMessage("No Response", "VCU did not answer", 2500); break;
+  }
+  return false;
+}
+
 void DisplayManager::ProcessDoubleClickInput() {
     if (inSettingsMenu) {
       // Exit settings menu
@@ -224,26 +209,27 @@ void DisplayManager::ProcessDoubleClickInput() {
       // Save parameter changes
       Parameter &param = parameters[currentParameterIndex];
       if (isValidParameterValue(tempParamValue, param.minimum, param.maximum)) {
-        canSDO.SetValue(param.id, tempParamValue);
-        param.value = tempParamValue;
-        isEditingParam = false;
+        if (reportWrite(canSDO.SetValue(param.id, tempParamValue))) {
+          param.value = tempParamValue;
+        }
       }
+      isEditingParam = false;  // on failure the value reverts to the VCU's
     } else if (inSettingsMode) {
       // Exit settings mode
       ExitSettingsMode();
     } else if (inSpotParams) {
       inSpotParams = false;
       screenIndex = SPOTPARAMSMAINSCREEN;
-    } else if (screenIndex == GEARSETTINGSCREEN) {
-        canSDO.SetValue(GEAR_PARAM_ID, gearSetting);
+    } else if (screenIndex == GEARSETTINGSCREEN && isEditing) {
+        reportWrite(canSDO.SetValue(GEAR_PARAM_ID, gearSetting));
         isEditing = false;
         lv_label_set_text(ui_gearEdittingLabel, "");
-    } else if (screenIndex == MOTORSETTINGSCREEN) {
-        canSDO.SetValue(MOTORS_ACTIVE_PARAM_ID, motorSetting);
+    } else if (screenIndex == MOTORSETTINGSCREEN && isEditing) {
+        reportWrite(canSDO.SetValue(MOTORS_ACTIVE_PARAM_ID, motorSetting));
         isEditing = false;
         lv_label_set_text(ui_motorEdittingLabel, "");
-    } else if (screenIndex == REGENSETTINGSCREEN) {
-        canSDO.SetValue(REGEN_MAX_PARAM_ID, regenSetting);
+    } else if (screenIndex == REGENSETTINGSCREEN && isEditing) {
+        reportWrite(canSDO.SetValue(REGEN_MAX_PARAM_ID, regenSetting));
         isEditing = false;
         lv_label_set_text(ui_regenEditing, "");
     }
@@ -297,35 +283,8 @@ void DisplayManager::Setup() {
   digitalWrite(PIN_POWER_ON, HIGH);
   tft.begin();
 
-  // Load rotation setting from SPIFFS
-  int rotation = 1; // Default rotation
-  if (SPIFFS.exists("/settings.json")) {
-    fs::File file = SPIFFS.open("/settings.json", "r");
-    if (file) {
-      DynamicJsonDocument settingsDoc(1024);
-      DeserializationError error = deserializeJson(settingsDoc, file);
-      file.close();
-
-      if (!error && settingsDoc.containsKey("rotation")) {
-        int savedRotation = settingsDoc["rotation"].as<int>();
-        // Accept 0, 90, 180, 270 degree rotations
-        if (savedRotation == 0) {
-          rotation = 1;
-        } else if (savedRotation == 90) {
-          rotation = 2;
-        } else if (savedRotation == 180) {
-          rotation = 3;
-        } else if (savedRotation == 270) {
-          rotation = 0;
-        }
-        Serial.print("Loaded rotation setting: ");
-        Serial.print(savedRotation);
-        Serial.print(" degrees (rotation value: ");
-        Serial.print(rotation);
-        Serial.println(")");
-      }
-    }
-  }
+  // Rotation from settings (loaded in setup() before this)
+  int rotation = (settings.rotation == 180) ? 3 : 1;
 
   currentRotation = rotation;  // Store in member variable
   tft.setRotation(rotation);
@@ -737,9 +696,8 @@ void DisplayManager::SpotParameterMainRefresh() {
 void DisplayManager::SettingsMainRefresh() {
   static lv_obj_t * settingsScreen = NULL;
   static lv_obj_t * titleLabel = NULL;
-  static lv_obj_t * rotateLabel = NULL;
-  static lv_obj_t * fetchLabel = NULL;
-  static lv_obj_t * serialRelayLabel = NULL;
+  static lv_obj_t * optionLabels[SETTINGS_OPTION_COUNT] = {NULL};
+  static lv_obj_t * infoLabel = NULL;
   static lv_obj_t * instructionLabel = NULL;
 
   // Create screen if it doesn't exist
@@ -747,89 +705,68 @@ void DisplayManager::SettingsMainRefresh() {
     settingsScreen = lv_obj_create(NULL);
     lv_obj_set_style_bg_color(settingsScreen, lv_color_black(), 0);
 
-    // Title
     titleLabel = lv_label_create(settingsScreen);
-    lv_obj_set_style_text_font(titleLabel, &lv_font_montserrat_44, 0);
     lv_obj_set_style_text_color(titleLabel, lv_color_white(), 0);
-    lv_obj_align(titleLabel, LV_ALIGN_TOP_MID, 0, 20);
 
-    // Rotate Screen option (hidden on entry screen)
-    rotateLabel = lv_label_create(settingsScreen);
-    lv_obj_set_style_text_font(rotateLabel, &lv_font_montserrat_22, 0);
-    lv_obj_set_style_text_color(rotateLabel, lv_color_white(), 0);
-    lv_obj_align(rotateLabel, LV_ALIGN_LEFT_MID, 20, -30);
+    for (int i = 0; i < SETTINGS_OPTION_COUNT; i++) {
+      optionLabels[i] = lv_label_create(settingsScreen);
+      lv_obj_set_style_text_font(optionLabels[i], &lv_font_montserrat_20, 0);
+      lv_obj_set_style_text_color(optionLabels[i], lv_color_white(), 0);
+      lv_obj_align(optionLabels[i], LV_ALIGN_TOP_LEFT, 20, 30 + i * 26);
+    }
 
-    // Fetch Parameters option (hidden on entry screen)
-    fetchLabel = lv_label_create(settingsScreen);
-    lv_obj_set_style_text_font(fetchLabel, &lv_font_montserrat_22, 0);
-    lv_obj_set_style_text_color(fetchLabel, lv_color_white(), 0);
-    lv_obj_align(fetchLabel, LV_ALIGN_LEFT_MID, 20, 0);
+    // WiFi network details, shown while the access point is on
+    infoLabel = lv_label_create(settingsScreen);
+    lv_obj_set_style_text_font(infoLabel, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(infoLabel, lv_color_make(150, 150, 150), 0);
+    lv_obj_align(infoLabel, LV_ALIGN_BOTTOM_MID, 0, -4);
 
-    // Serial Relay option (hidden on entry screen)
-    serialRelayLabel = lv_label_create(settingsScreen);
-    lv_obj_set_style_text_font(serialRelayLabel, &lv_font_montserrat_22, 0);
-    lv_obj_set_style_text_color(serialRelayLabel, lv_color_white(), 0);
-    lv_obj_align(serialRelayLabel, LV_ALIGN_LEFT_MID, 20, 30);
-
-    // Instructions
     instructionLabel = lv_label_create(settingsScreen);
     lv_obj_set_style_text_font(instructionLabel, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(instructionLabel, lv_color_white(), 0);
     lv_obj_set_style_text_align(instructionLabel, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(instructionLabel, LV_ALIGN_CENTER, 0, 40);
+    lv_label_set_text(instructionLabel, "Click: Enter\nDouble-Click: Exit");
   }
 
-  // Show different content based on whether we're in settings menu or entry screen
   if (inSettingsMenu) {
-    // In settings menu - show options
+    lv_obj_set_style_text_font(titleLabel, &lv_font_montserrat_20, 0);
+    lv_obj_align(titleLabel, LV_ALIGN_TOP_MID, 0, 4);
     setText(titleLabel, "SETTINGS");
-    lv_obj_set_style_text_font(titleLabel, &lv_font_montserrat_28, 0);
-    lv_obj_align(titleLabel, LV_ALIGN_TOP_MID, 0, 10);
 
-    // Show options
-    lv_obj_clear_flag(rotateLabel, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(fetchLabel, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(serialRelayLabel, LV_OBJ_FLAG_HIDDEN);
+    char text[SETTINGS_OPTION_COUNT][40];
+    bool relayOn = serialCommandHandler != nullptr && serialCommandHandler->IsEnabled();
+    snprintf(text[0], sizeof(text[0]), "Rotate Screen");
+    snprintf(text[1], sizeof(text[1]), "Fetch Parameters");
+    snprintf(text[2], sizeof(text[2]), "Serial Relay [%s]", relayOn ? "ON" : "OFF");
+    snprintf(text[3], sizeof(text[3]), "WiFi [%s]", settings.wifiEnabled ? "ON" : "OFF");
 
-    // Get current serial relay state
-    const char* relayState = (serialCommandHandler != nullptr && serialCommandHandler->IsEnabled()) ? "ON" : "OFF";
-    char relayText[40];
-    snprintf(relayText, sizeof(relayText), "  Serial Relay [%s]", relayState);
-
-    // Update selection indicator
-    if (settingsMenuOption == 0) {
-      setText(rotateLabel, "> Rotate Screen");
-      setText(fetchLabel, "  Fetch Parameters");
-      setText(serialRelayLabel, relayText);
-    } else if (settingsMenuOption == 1) {
-      setText(rotateLabel, "  Rotate Screen");
-      setText(fetchLabel, "> Fetch Parameters");
-      setText(serialRelayLabel, relayText);
-    } else {
-      setText(rotateLabel, "  Rotate Screen");
-      setText(fetchLabel, "  Fetch Parameters");
-      snprintf(relayText, sizeof(relayText), "> Serial Relay [%s]", relayState);
-      setText(serialRelayLabel, relayText);
+    for (int i = 0; i < SETTINGS_OPTION_COUNT; i++) {
+      char line[44];
+      snprintf(line, sizeof(line), "%s %s", (i == settingsMenuOption) ? ">" : " ", text[i]);
+      lv_obj_clear_flag(optionLabels[i], LV_OBJ_FLAG_HIDDEN);
+      setText(optionLabels[i], line);
     }
 
-    // Hide instructions to prevent overlap with menu items
+    if (settings.wifiEnabled) {
+      char info[80];
+      snprintf(info, sizeof(info), "SSID %s  Pwd %s  http://192.168.4.1", AP_SSID_NAME, GetApPassword().c_str());
+      setText(infoLabel, info);
+      lv_obj_clear_flag(infoLabel, LV_OBJ_FLAG_HIDDEN);
+    } else {
+      lv_obj_add_flag(infoLabel, LV_OBJ_FLAG_HIDDEN);
+    }
     lv_obj_add_flag(instructionLabel, LV_OBJ_FLAG_HIDDEN);
   } else {
-    // Entry screen - show title and instructions
-    setText(titleLabel, "SETTINGS");
     lv_obj_set_style_text_font(titleLabel, &lv_font_montserrat_44, 0);
     lv_obj_align(titleLabel, LV_ALIGN_TOP_MID, 0, 20);
+    setText(titleLabel, "SETTINGS");
 
-    // Hide options
-    lv_obj_add_flag(rotateLabel, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(fetchLabel, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(serialRelayLabel, LV_OBJ_FLAG_HIDDEN);
-
-    // Show instructions on entry screen
+    for (int i = 0; i < SETTINGS_OPTION_COUNT; i++) {
+      lv_obj_add_flag(optionLabels[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_add_flag(infoLabel, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(instructionLabel, LV_OBJ_FLAG_HIDDEN);
-    setText(instructionLabel, "Click: Enter\nDouble-Click: Exit");
-    lv_obj_set_style_text_font(instructionLabel, &lv_font_montserrat_20, 0);
-    lv_obj_align(instructionLabel, LV_ALIGN_CENTER, 0, 40);
   }
 
   loadScreen(settingsScreen);

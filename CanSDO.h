@@ -40,7 +40,7 @@ class CanSDO
 {
    public:
       enum State { IDLE, ERROR, OBTAINVALUE, OBTAINSERIAL, OBTAINJSON, VCUUPDATE };
-      enum SetResult { Ok, UnknownIndex, ValueOutOfRange, CommError };
+      enum SetResult { Ok, UnknownIndex, ValueOutOfRange, CommError, Locked };
       enum FetchResult { InProgress, Success, Failed };
       enum UpdateState { UPD_IDLE, SEND_MAGIC, SEND_SIZE, SEND_PAGE, CHECK_CRC, UPDATE_COMPLETE, UPDATE_ERROR };
 
@@ -48,7 +48,11 @@ class CanSDO
       CanSDO();
       void Setup();
       void Loop();
-      SetResult SetValue(int id, double value);
+      // Refuses (Locked) unless the VCU reports a safe opmode, so parameters can't be changed
+      // while driving. allowWhileRunning is for the serial relay, which exists to send live requests.
+      SetResult SetValue(int id, double value, bool allowWhileRunning = false);
+      bool IsSafeToWrite();                      // opmode read OK and not Run/Precharge
+      bool IsSafeToFlash();                      // opmode read OK and Off
       double GetValue(int id);                   // returns 0 on failure (legacy)
       bool TryGetValue(int id, double &value);   // false on abort/timeout
       void StartJsonFetch();                     // main loop only

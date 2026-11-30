@@ -316,10 +316,20 @@
                         <div class="setting-description">Forward serial commands to VCU and send timeout values when idle</div>
                     </div>
                     <label class="toggle-switch">
-                        <input type="checkbox" id="serialRelayEnabled" checked>
+                        <input type="checkbox" id="serialRelayEnabled">
                         <span class="toggle-slider"></span>
                     </label>
                 </div>
+            </div>
+        </div>
+
+        <div class="settings-section">
+            <div class="section-title">WiFi</div>
+
+            <div class="setting-item">
+                <div class="setting-name">Access point password</div>
+                <div class="setting-description" id="apPasswordStatus">8-63 characters. Leave blank to keep the current password. WiFi is switched on/off from the display's Settings menu.</div>
+                <input type="password" id="apPassword" minlength="8" maxlength="63" autocomplete="new-password" style="width:100%;padding:8px;margin-top:8px;">
             </div>
         </div>
 
@@ -352,6 +362,12 @@
                     if (settings.serialRelayEnabled !== undefined) {
                         document.getElementById('serialRelayEnabled').checked = settings.serialRelayEnabled;
                     }
+
+                    if (settings.customApPassword !== undefined) {
+                        document.getElementById('apPasswordStatus').textContent =
+                            (settings.customApPassword ? 'Custom password set. ' : 'Using the per-device default shown on the display. ') +
+                            'Enter a new one (8-63 characters) to change it; takes effect next time WiFi is switched on.';
+                    }
                 }
             } catch (error) {
                 console.log('Using default settings');
@@ -366,6 +382,15 @@
                 rotation: parseInt(rotation),
                 serialRelayEnabled: serialRelayEnabled
             };
+
+            const apPassword = document.getElementById('apPassword').value;
+            if (apPassword.length > 0) {
+                if (apPassword.length < 8 || apPassword.length > 63) {
+                    showMessage('WiFi password must be 8-63 characters', 'error');
+                    return;
+                }
+                settings.apPassword = apPassword;
+            }
 
             try {
                 const response = await fetch('/api/settings', {

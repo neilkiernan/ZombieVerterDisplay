@@ -2,6 +2,7 @@
 #include "CanSDOQueue.h"
 #include "Arduino.h"
 #include "SPIFFS.h"
+#include "Globals.h"
 
 CanSDO::CanSDO() : state(IDLE), toggleBit(false), jsonFetchTimeout(0), segmentCount(0),
                     expectedDataSize(0), receivedDataSize(0), jsonFile(NULL),
@@ -61,8 +62,28 @@ void CanSDO::setValueSdo(uint16_t index, uint8_t subIndex, uint32_t value) {
   twai_transmit(&outMessage, pdMS_TO_TICKS(10));
 }
 
-CanSDO::SetResult CanSDO::SetValue(int id, double value) {
+bool CanSDO::IsSafeToWrite() {
+  double opmode;
+  if (!TryGetValue(OPMODE_VALUE_ID, opmode)) return false;  // can't confirm, refuse
+  int mode = (int)opmode;
+  return mode != OPMODE_RUN && mode != OPMODE_PRECHARGE;
+}
+
+bool CanSDO::IsSafeToFlash() {
+  double opmode;
+  if (!TryGetValue(OPMODE_VALUE_ID, opmode)) return false;
+  return (int)opmode == OPMODE_OFF;
+}
+
+CanSDO::SetResult CanSDO::SetValue(int id, double value, bool allowWhileRunning) {
   if (state != IDLE) return CommError;
+
+  if (!allowWhileRunning && !IsSafeToWrite()) {
+    Serial.print("Write to param ");
+    Serial.print(id);
+    Serial.println(" refused: VCU in Run/Precharge or opmode unreadable");
+    return Locked;
+  }
 
   // Delegate to the SDO queue (blocking; mutex protected so safe from the web task)
   int result = sdoQueue.WriteValueBlocking(id, value);

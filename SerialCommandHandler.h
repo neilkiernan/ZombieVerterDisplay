@@ -31,6 +31,7 @@ class SerialCommandHandler
       unsigned long lastTimeoutTime;
       int lastCommandId;
       unsigned long lastCommandIdTime;
+      bool commandReceived = false;
 
       void processCommand(String command);
       void sendTimeoutCommands();

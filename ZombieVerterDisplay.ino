@@ -8,6 +8,7 @@
 #include "Globals.h"
 #include "GVRETServer.h"
 #include "SerialCommandHandler.h"
+#include "Settings.h"
 
 #include "FS.h"
 #include "SPIFFS.h"
@@ -18,8 +19,6 @@
 #include <ArduinoJson.h>
 #include "driver/twai.h"
 
-#define AP_SSID "ZombieDisplay"
-#define AP_PWD  "DisplayZombie"
 
 #define FORMAT_SPIFFS_IF_FAILED true
 
@@ -35,6 +34,7 @@ DynamicJsonDocument paramsDoc(40960);  // 40KB to handle large params.json file
 
 volatile bool reloadParamsRequested = false;  // set by web task, handled in loop()
 bool gvretRunning = false;
+bool webServerStarted = false;
 CanSDO::FetchResult lastFetchResult = CanSDO::Failed;
 CanSDO::UpdateState lastVcuUpdateState = CanSDO::UPD_IDLE;
 
@@ -180,6 +180,32 @@ bool saveParamsFile() {
   return true;
 }
 
+// Start or stop the WiFi access point to match settings.wifiEnabled.
+// Off by default: anyone on the AP can change VCU parameters and flash VCU firmware.
+void ApplyWifiSetting() {
+  if (settings.wifiEnabled) {
+    WiFi.mode(WIFI_AP);
+    String pwd = GetApPassword();
+    WiFi.softAP(AP_SSID_NAME, pwd.c_str());
+    if (!webServerStarted) {
+      server.begin();  // needs the network stack, so only once WiFi has been started
+      webServerStarted = true;
+    }
+    Serial.print("WiFi AP on: ");
+    Serial.print(AP_SSID_NAME);
+    Serial.print(" / ");
+    Serial.println(pwd);
+  } else {
+    if (gvretRunning) {
+      GVRETServer::getInstance().stop();
+      gvretRunning = false;
+    }
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_OFF);
+    Serial.println("WiFi AP off");
+  }
+}
+
 void setup() {
   // put your setup code here, to run once:
 
@@ -191,6 +217,8 @@ void setup() {
     Serial.println("SPIFFS Mount Failed");
     return;
   }
+
+  LoadSettings();
 
   if (parseParamsFile()) {
     Serial.println("Parameters loaded successfully!");
@@ -207,26 +235,8 @@ void setup() {
   // Give DisplayManager access to SerialCommandHandler for on-screen settings
   displayManager.SetSerialCommandHandler(&serialCommandHandler);
 
-  // Load serial relay setting from settings.json
-  if (SPIFFS.exists("/settings.json")) {
-    File settingsFile = SPIFFS.open("/settings.json", "r");
-    if (settingsFile) {
-      DynamicJsonDocument settingsDoc(1024);
-      DeserializationError error = deserializeJson(settingsDoc, settingsFile);
-      settingsFile.close();
+  serialCommandHandler.SetEnabled(settings.serialRelayEnabled);
 
-      if (!error && settingsDoc.containsKey("serialRelayEnabled")) {
-        bool relayEnabled = settingsDoc["serialRelayEnabled"].as<bool>();
-        serialCommandHandler.SetEnabled(relayEnabled);
-        Serial.print("Loaded serial relay setting: ");
-        Serial.println(relayEnabled ? "enabled" : "disabled");
-      }
-    }
-  }
-
-  //wifi
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PWD);
 
   server.on("/", HTTP_GET, [](AsyncWebServerRequest * request) {
     if (SPIFFS.exists("/index.html")) {
@@ -370,6 +380,9 @@ void setup() {
           Serial.println("Error: Unknown parameter ID");
           request->send(400, "application/json", "{\"error\":\"Unknown parameter ID\"}");
           break;
+        case CanSDO::Locked:
+          request->send(409, "application/json", "{\"error\":\"Locked: VCU is in Run/Precharge or not responding\"}");
+          break;
         case CanSDO::CommError:
           Serial.println("Error: Communication error");
           request->send(500, "application/json", "{\"error\":\"Communication error\"}");
@@ -446,18 +459,17 @@ void setup() {
 
   // API endpoint to get settings
   server.on("/api/settings", HTTP_GET, [](AsyncWebServerRequest * request) {
-    // Open settings file if it exists
-    if (SPIFFS.exists("/settings.json")) {
-      File file = SPIFFS.open("/settings.json", "r");
-      if (file) {
-        String settings = file.readString();
-        file.close();
-        request->send(200, "application/json", settings);
-        return;
-      }
-    }
-    // Return default settings if file doesn't exist
-    request->send(200, "application/json", "{\"rotation\":0,\"serialRelayEnabled\":true}");
+    // Password is never sent back, only whether a custom one is set
+    String response = "{\"rotation\":";
+    response += settings.rotation;
+    response += ",\"serialRelayEnabled\":";
+    response += settings.serialRelayEnabled ? "true" : "false";
+    response += ",\"wifiEnabled\":";
+    response += settings.wifiEnabled ? "true" : "false";
+    response += ",\"customApPassword\":";
+    response += settings.apPassword.length() >= 8 ? "true" : "false";
+    response += "}";
+    request->send(200, "application/json", response);
   });
 
   // API endpoint to save settings
@@ -481,8 +493,7 @@ void setup() {
 
     // Process when all data is received
     if (index + len == total) {
-      Serial.print("Received settings data: ");
-      Serial.println(jsonBuffer);
+      Serial.println("Received settings data");
 
       // Parse the JSON data
       DynamicJsonDocument settingsDoc(1024);
@@ -495,28 +506,31 @@ void setup() {
         return;
       }
 
-      // Apply serial relay setting if present
+      // Merge posted keys into the current settings (a key not posted keeps its value)
       if (settingsDoc.containsKey("serialRelayEnabled")) {
-        bool relayEnabled = settingsDoc["serialRelayEnabled"].as<bool>();
-        serialCommandHandler.SetEnabled(relayEnabled);
+        settings.serialRelayEnabled = settingsDoc["serialRelayEnabled"].as<bool>();
+        serialCommandHandler.SetEnabled(settings.serialRelayEnabled);
       }
+      if (settingsDoc.containsKey("rotation")) {
+        settings.rotation = settingsDoc["rotation"].as<int>();  // applied on next boot
+      }
+      if (settingsDoc.containsKey("apPassword")) {
+        String pwd = settingsDoc["apPassword"].as<String>();
+        if (pwd.length() == 0 || (pwd.length() >= 8 && pwd.length() <= 63)) {
+          settings.apPassword = pwd;  // takes effect next time WiFi is switched on
+        } else {
+          request->send(400, "application/json", "{\"error\":\"WiFi password must be 8-63 characters\"}");
+          return;
+        }
+      }
+      // wifiEnabled is only changed from the display itself, so the web page can't lock you out
 
-      // Save to SPIFFS
-      File file = SPIFFS.open("/settings.json", "w");
-      if (!file) {
+      if (!SaveSettings()) {
         request->send(500, "application/json", "{\"error\":\"Failed to save settings\"}");
-        Serial.println("Failed to open settings.json for writing");
-        return;
-      }
-
-      if (serializeJson(settingsDoc, file) == 0) {
-        file.close();
-        request->send(500, "application/json", "{\"error\":\"Failed to write settings\"}");
         Serial.println("Failed to write settings.json");
         return;
       }
 
-      file.close();
       request->send(200, "application/json", "{\"success\":true,\"message\":\"Settings saved successfully\"}");
       Serial.println("Settings saved successfully");
 
@@ -636,6 +650,12 @@ void setup() {
       return;
     }
 
+    // Flashing resets the VCU: only allow it when the VCU confirms it is Off
+    if (!canSdo.IsSafeToFlash()) {
+      request->send(200, "application/json", "{\"success\":false,\"error\":\"VCU must be in opmode Off (and responding) to update\"}");
+      return;
+    }
+
     // Start the update on the main loop; progress/errors are reported via /api/vcu-firmware/status
     canSdo.RequestVcuUpdate("/vcu_firmware.bin");
     request->send(200, "application/json", "{\"success\":true,\"message\":\"VCU firmware update requested\"}");
@@ -668,7 +688,9 @@ void setup() {
   });
 
   AsyncElegantOTA.begin(&server);    // Start AsyncElegantOTA at /update
-  server.begin();
+
+  // WiFi (and the web server with it) only runs if enabled in Settings
+  ApplyWifiSetting();
 
 
 }

@@ -35,6 +35,8 @@ struct Parameter {
 
 #define LASTSCREEN               7
 
+#define SETTINGS_OPTION_COUNT    4   // Rotate, Fetch, Serial Relay, WiFi
+
 // Forward declarations
 class DataRetriever;
 class SerialCommandHandler;
@@ -96,7 +98,7 @@ class DisplayManager
       bool inSettingsMenu = false;
       bool isEditingParam = false;
       float tempParamValue = 0.0f;
-      int settingsMenuOption = 0;  // 0 = Rotate, 1 = Fetch
+      int settingsMenuOption = 0;  // 0 = Rotate, 1 = Fetch, 2 = Serial relay, 3 = WiFi
       int currentRotation = 0;  // 0-3 for 0°, 90°, 180°, 270°
       
       // Parameters from JSON
@@ -132,6 +134,7 @@ class DisplayManager
       static APA102<PIN_APA102_DI, PIN_APA102_CLK> ledStrip;
 
       void loadScreen(lv_obj_t* screen);
+      bool reportWrite(int result);
       static void setText(lv_obj_t* label, const char* text);
       void Screen1Refresh();
       void Screen2Refresh();

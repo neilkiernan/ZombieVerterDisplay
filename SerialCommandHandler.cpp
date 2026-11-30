@@ -1,7 +1,7 @@
 #include "SerialCommandHandler.h"
 
 SerialCommandHandler::SerialCommandHandler(CanSDO &canSDO)
-    : canSDO(canSDO), serialPort(1), lastCommandTime(0), timeoutCommandsSent(false), enabled(true),
+    : canSDO(canSDO), serialPort(1), lastCommandTime(0), timeoutCommandsSent(false), enabled(false),
       lastTimeoutTime(0), lastCommandId(-1), lastCommandIdTime(0) {  // Use Serial1
     buffer.reserve(64);  // Reserve space for buffer
 }
@@ -29,6 +29,7 @@ void SerialCommandHandler::Loop() {
             // End of command - process it
             if (buffer.length() > 0) {
                 processCommand(buffer);
+                commandReceived = true;
                 buffer = "";  // Clear buffer
                 lastCommandTime = millis();  // Update timestamp
                 timeoutCommandsSent = false;  // Reset timeout flag
@@ -48,7 +49,9 @@ void SerialCommandHandler::Loop() {
     if (fetchStatus == CanSDO::InProgress) {
         // Reset timeout while fetching parameters from VCU
         lastCommandTime = millis();
-    } else if (millis() - lastCommandTime >= TIMEOUT_MS) {
+    } else if (commandReceived && millis() - lastCommandTime >= TIMEOUT_MS) {
+        // Only act as a failsafe once a controller has actually sent something; with nothing
+        // connected it used to write 0 to params 155/154/144 every 5 seconds.
         sendTimeoutCommands();
         // Reset timer to wait another 5 seconds before sending again
         lastCommandTime = millis();
@@ -64,6 +67,7 @@ void SerialCommandHandler::SetEnabled(bool isEnabled) {
     if (!enabled) {
         // Clear buffer and reset state when disabled
         buffer = "";
+        commandReceived = false;
         timeoutCommandsSent = true;  // Prevent timeout messages when disabled
     } else {
         // Reset timeout timer when enabled
@@ -110,7 +114,8 @@ void SerialCommandHandler::processCommand(String command) {
     Serial.print(", Value: ");
     Serial.println(value);
 
-    CanSDO::SetResult result = canSDO.SetValue(id, value);
+    // The relay is for live requests from another controller, so it bypasses the Run interlock
+    CanSDO::SetResult result = canSDO.SetValue(id, value, true);
 
     switch (result) {
         case CanSDO::Ok:
@@ -149,7 +154,7 @@ void SerialCommandHandler::sendTimeoutCommands() {
         Serial.print(id);
         Serial.println(" to 0");
 
-        CanSDO::SetResult result = canSDO.SetValue(id, 0.0);
+        CanSDO::SetResult result = canSDO.SetValue(id, 0.0, true);
 
         if (result != CanSDO::Ok) {
             Serial.print("Warning: Failed to set timeout parameter ");
