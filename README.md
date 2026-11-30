@@ -10,6 +10,22 @@ alternatively I'm working on a PCB with the power supply and Can Bus transceiver
 
 UI created in Squireline Studio
 
+## dev branch changes (neilkiernan fork)
+
+Untested on hardware until noted otherwise. Summary:
+
+- **Freeze fix**: values are polled with one non-blocking SDO read at a time, so a slow or silent VCU no longer stalls the loop.
+- **WiFi is off by default.** Turn it on from the display: Settings > WiFi. The SSID, password and address are shown on that screen. The password is per-device (or set your own on the web Settings page).
+- **Parameter writes are locked** unless the VCU reports an opmode other than Run/Precharge. VCU firmware updates need opmode Off.
+- **Serial relay is off by default.**
+- Editing parameters: rotate to change, click to change step size (0.1/1/10/100), double-click to save. Option lists step through their listed values.
+
+Builds: every push runs the GitHub Action. Download `firmware-<sha>` from the run's Summary page:
+- `ZombieVerterDisplay-full.bin`: flash at 0x0 with esptool or the ESP web flasher (erases settings and params.json).
+- `ZombieVerterDisplay.ino.bin`: app only, for OTA at `http://192.168.4.1/update`. This only works if the existing partition layout matches (8 MB scheme), so use the full image the first time.
+
+Local build: ESP32 Arduino core **2.0.17**, board ESP32S3 Dev Module, Flash Size 8MB, Partition Scheme "8M with spiffs", USB CDC On Boot enabled. Library versions and the TFT_eSPI setup (Setup210_LilyGo_T_Embed_S3) are in `.github/workflows/build-and-deploy.yml`.
+
 ## Web Flasher - Easy Installation
 
 **One-Click Install:** Flash your Lilygo T-Embed directly from your browser — no development tools needed!

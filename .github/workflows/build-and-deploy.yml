@@ -1,17 +1,26 @@
-name: Build and Deploy Web Flasher
+name: Build (and deploy Web Flasher)
 
 on:
   push:
     branches:
-      - main
+      - '**'
     tags:
       - 'v*'
+  pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
   pages: write
   id-token: write
+
+env:
+  # Code targets the ESP32 Arduino core 2.x API (e.g. AsyncElegantOTA, esp_int_wdt). Pin it.
+  ESP32_CORE_VERSION: 2.0.17
+  ESP32_INDEX_URL: https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+  # T-Embed has 16 MB flash; the 8 MB scheme gives a 3 MB app slot (with OTA) and 1.5 MB SPIFFS.
+  FQBN: esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=8M,PartitionScheme=default_8MB
+  PARTITIONS_CSV: default_8MB.csv
 
 jobs:
   build:
@@ -22,115 +31,99 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Arduino CLI
-        uses: arduino/setup-arduino-cli@v1
+        uses: arduino/setup-arduino-cli@v2
 
-      - name: Install ESP32 platform
+      - name: Install ESP32 core
         run: |
-          arduino-cli config init
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls "$ESP32_INDEX_URL"
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32
+          arduino-cli core install "esp32:esp32@${ESP32_CORE_VERSION}"
 
-      - name: Install required libraries
+      - name: Install libraries (pinned)
         run: |
           arduino-cli lib install "lvgl@8.3.9"
           arduino-cli lib install "TFT_eSPI@2.5.43"
           arduino-cli lib install "OneButton@2.0.4"
-          arduino-cli lib install "RotaryEncoder@1.5.2"
-          arduino-cli lib install "ArduinoJson"
-          arduino-cli lib install "AsyncTCP"
-          arduino-cli lib install "ESP Async WebServer"
-          arduino-cli lib install "ElegantOTA"
+          arduino-cli lib install "ArduinoJson@6.21.5"
 
-      - name: Copy LVGL configuration
+          # Not reliably in the Library Manager under these names: clone pinned tags
+          mkdir -p "$HOME/Arduino/libraries"
+          cd "$HOME/Arduino/libraries"
+          git clone --depth 1 --branch v3.6.1  https://github.com/ESP32Async/AsyncTCP.git
+          git clone --depth 1 --branch v3.12.1 https://github.com/ESP32Async/ESPAsyncWebServer.git
+          git clone --depth 1 --branch v2.2.8  https://github.com/ayushsharma82/AsyncElegantOTA.git
+          git clone --depth 1 --branch 3.0.0   https://github.com/pololu/apa102-arduino.git APA102
+
+      - name: Configure LVGL and TFT_eSPI for the LilyGO T-Embed
         run: |
-          # Copy lv_conf.h to the Arduino libraries directory
-          cp lv_conf.h $HOME/Arduino/libraries/
+          cp lv_conf.h "$HOME/Arduino/libraries/"
+          SEL="$HOME/Arduino/libraries/TFT_eSPI/User_Setup_Select.h"
+          # Use the T-Embed setup (ST7789 170x320) instead of the default ILI9341 setup
+          sed -i 's|^#include <User_Setup.h>|//#include <User_Setup.h>|' "$SEL"
+          sed -i 's|^//#include <User_Setups/Setup210_LilyGo_T_Embed_S3.h>|#include <User_Setups/Setup210_LilyGo_T_Embed_S3.h>|' "$SEL"
+          grep -n "Setup210_LilyGo_T_Embed_S3" "$SEL"
 
       - name: Compile sketch
         run: |
-          arduino-cli compile --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc \
+          arduino-cli compile --fqbn "$FQBN" \
+            --warnings default \
             --output-dir ./build \
             --export-binaries \
             ZombieVerterDisplay.ino
+          ls -la ./build/
 
-      - name: List build outputs
-        run: ls -la ./build/
-
-      - name: Download ESP32 tools for merging
+      - name: Build SPIFFS image (web pages, default params.json)
         run: |
-          # Get the esptool from pip
-          pip install esptool
-
-          # Download bootloader and partition files
-          mkdir -p esp32-tools
-          wget -q https://github.com/espressif/arduino-esp32/raw/master/tools/partitions/default.bin -O esp32-tools/partitions.bin
-          wget -q https://github.com/espressif/arduino-esp32/raw/master/tools/sdk/esp32s3/bin/bootloader_dio_80m.bin -O esp32-tools/bootloader.bin
+          CSV=$(find "$HOME/.arduino15/packages/esp32/hardware/esp32" -path "*tools/partitions/${PARTITIONS_CSV}" | head -n 1)
+          SPIFFS_OFFSET=$(awk -F, '$1 ~ /spiffs/ {gsub(/ /,"",$4); print $4}' "$CSV")
+          SPIFFS_SIZE=$(awk -F, '$1 ~ /spiffs/ {gsub(/ /,"",$5); print $5}' "$CSV")
+          echo "SPIFFS at $SPIFFS_OFFSET size $SPIFFS_SIZE"
+          echo "SPIFFS_OFFSET=$SPIFFS_OFFSET" >> "$GITHUB_ENV"
+          MKSPIFFS=$(find "$HOME/.arduino15/packages/esp32/tools/mkspiffs" -type f -name mkspiffs | head -n 1)
+          # Only ship the live pages, not the .bak copies
+          mkdir -p spiffs_data
+          find data -maxdepth 1 -type f ! -name '*.bak' -exec cp {} spiffs_data/ \;
+          "$MKSPIFFS" -c spiffs_data -b 4096 -p 256 -s "$SPIFFS_SIZE" build/spiffs.bin
 
       - name: Create merged firmware binary
         run: |
-          # Merge bootloader, partitions, app, and SPIFFS into single binary
-          # Standard ESP32-S3 offsets:
-          # 0x0000 = bootloader
-          # 0x8000 = partition table
-          # 0xe000 = boot_app0
-          # 0x10000 = app firmware
-          # 0x290000 = SPIFFS (standard default partition)
+          pip install esptool
+          BOOT_APP0=$(find "$HOME/.arduino15/packages/esp32/hardware/esp32" -name boot_app0.bin | head -n 1)
+          python -m esptool --chip esp32s3 merge_bin \
+            -o build/ZombieVerterDisplay-full.bin \
+            --flash_mode keep --flash_freq keep --flash_size 8MB \
+            0x0000  build/ZombieVerterDisplay.ino.bootloader.bin \
+            0x8000  build/ZombieVerterDisplay.ino.partitions.bin \
+            0xe000  "$BOOT_APP0" \
+            0x10000 build/ZombieVerterDisplay.ino.bin \
+            "$SPIFFS_OFFSET" build/spiffs.bin
+          mkdir -p web-flasher
+          cp build/ZombieVerterDisplay-full.bin web-flasher/firmware.bin
+          ls -lh build/*.bin
 
-          # Get boot_app0.bin
-          wget -q https://github.com/espressif/arduino-esp32/raw/master/tools/partitions/boot_app0.bin -O esp32-tools/boot_app0.bin
-
-          # Find the compiled firmware (it might have different names)
-          FIRMWARE=$(find ./build -name "*.ino.bin" | head -n 1)
-          echo "Found firmware: $FIRMWARE"
-
-          # Check if SPIFFS binary exists
-          if [ -f "ZombieVerterDisplay.spiffs.bin" ]; then
-            echo "Using existing SPIFFS binary"
-            SPIFFS_BIN="ZombieVerterDisplay.spiffs.bin"
-          elif [ -f "./build/ZombieVerterDisplay.spiffs.bin" ]; then
-            echo "Using build directory SPIFFS binary"
-            SPIFFS_BIN="./build/ZombieVerterDisplay.spiffs.bin"
-          else
-            echo "No SPIFFS binary found, creating merged binary without SPIFFS"
-            SPIFFS_BIN=""
-          fi
-
-          # Create the merged binary
-          if [ -n "$SPIFFS_BIN" ]; then
-            python -m esptool --chip esp32s3 merge_bin \
-              -o web-flasher/firmware.bin \
-              --flash_mode dio \
-              --flash_freq 80m \
-              --flash_size 8MB \
-              0x0000 esp32-tools/bootloader.bin \
-              0x8000 esp32-tools/partitions.bin \
-              0xe000 esp32-tools/boot_app0.bin \
-              0x10000 "$FIRMWARE" \
-              0x290000 "$SPIFFS_BIN"
-          else
-            python -m esptool --chip esp32s3 merge_bin \
-              -o web-flasher/firmware.bin \
-              --flash_mode dio \
-              --flash_freq 80m \
-              --flash_size 8MB \
-              0x0000 esp32-tools/bootloader.bin \
-              0x8000 esp32-tools/partitions.bin \
-              0xe000 esp32-tools/boot_app0.bin \
-              0x10000 "$FIRMWARE"
-          fi
-
-      - name: Verify firmware binary
-        run: |
-          ls -lh web-flasher/firmware.bin
-          echo "Firmware binary created successfully"
+      # Download these from the run's Summary page:
+      #  - ZombieVerterDisplay-full.bin: flash at 0x0 (erases settings/params)
+      #  - ZombieVerterDisplay.ino.bin:  app only, for OTA via http://192.168.4.1/update
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ github.sha }}
+          path: |
+            build/ZombieVerterDisplay-full.bin
+            build/ZombieVerterDisplay.ino.bin
+            build/spiffs.bin
 
       - name: Upload artifact for GitHub Pages
+        if: github.ref == 'refs/heads/main' && vars.ENABLE_PAGES == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: ./web-flasher
 
+  # Only deploys if the repository variable ENABLE_PAGES is 'true' and Pages is set to GitHub Actions
   deploy:
     needs: build
+    if: github.ref == 'refs/heads/main' && vars.ENABLE_PAGES == 'true'
     runs-on: ubuntu-latest
 
     environment:
